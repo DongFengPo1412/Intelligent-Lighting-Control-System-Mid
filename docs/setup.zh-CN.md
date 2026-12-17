@@ -1,6 +1,6 @@
 # Mid 部署与操作
 
-**简体中文** · [English](setup.en.md) · [日本語](setup.ja.md) · [项目首页](../README.md)
+**简体中文** · [English](setup.en.md) · [日本語](setup.ja.md) · [项目首页](../README_ZH.md)
 
 [工程结构](#structure) · [硬件](#hardware) · [WROOM](#wroom) · [S3](#s3) · [Jetson](#jetson) · [操作检查](#operation) · [排查](#troubleshooting)
 

@@ -1,6 +1,6 @@
 # Mid 技术说明
 
-**简体中文** · [English](technical-notes.en.md) · [日本語](technical-notes.ja.md) · [项目首页](../README.md)
+**简体中文** · [English](technical-notes.en.md) · [日本語](technical-notes.ja.md) · [项目首页](../README_ZH.md)
 
 [源码与版本](#source-map) · [语音工具](#speech) · [音频算法](#audio) · [显示与游戏](#display-games) · [视觉](#vision) · [通信](#communication) · [实现范围](#implementation-status)
 

@@ -1,6 +1,6 @@
 # Mid setup and operation
 
-[简体中文](setup.zh-CN.md) · **English** · [日本語](setup.ja.md) · [Project overview](../README_EN.md)
+[简体中文](setup.zh-CN.md) · **English** · [日本語](setup.ja.md) · [Project overview](../README.md)
 
 [Structure](#structure) · [Hardware](#hardware) · [WROOM](#wroom) · [S3](#s3) · [Jetson](#jetson) · [Operation checks](#operation) · [Troubleshooting](#troubleshooting)
 
