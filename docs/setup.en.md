@@ -134,7 +134,7 @@ The command requests red; it is not a hardware ACK. Confirm WROOM logs and the p
 1. **Matrix/USB:** at 115200 on WROOM, send newline-terminated `1`, `2`, `3`, `0`; observe red, blue, green, off, and coordinate orientation.
 2. **Phone games:** E enters Snake; W/S/A/D steer. F enters Tetris; W rotates, S steps down, A/D move sideways. Observe two-digit scores after game over. Repeating the active mode does not reinitialize it.
 3. **S3 speech:** verify the online session, then the actual `self.device.set_light_mode` call and UART output. A tool success return is not display confirmation.
-4. **Playback spectrum:** obtain playable server audio, enable music analysis, and confirm `15` plus `f,` packets with seventeen integers. Serial 15 alone creates no FFT data. Correct the short silence frame before accepting silence/exit behavior.
+4. **Playback spectrum:** play server audio with music analysis enabled. Check for mode `15` and `f,` frames carrying a beat value and 16 bands. Silence should send 17 zeros. Mode `15` alone produces no FFT data.
 5. **Vision:** open hand 5, victory 6, fist 7; enrolled `ylk` red, `zzc` blue. Separately check target loss, person changes, serial failure, and competing inputs.
 
 Record board, firmware commit, panel revision, toolchain, inputs, logs, and observations. This is a checklist to execute, not a report of tests passed in this audit.
@@ -146,8 +146,8 @@ Record board, firmware commit, panel revision, toolchain, inputs, logs, and obse
 | Symptom | What to inspect |
 | :--- | :--- |
 | Missing macros/build failure after copying configuration | Restore the correct `Config.h` content; use only credentials in the private file, not the old example replacement. |
-| Tiled/reversed image | Distinguish historical four-panel and current single-panel layouts; check DIN and `MatrixLayout.h`. |
-| Frozen spectrum or failed music exit | Check valid frames, silence field count, 1.2 s guard, and S3 flag; no frame-independent decay exists. |
+| Tiled/reversed image | Distinguish historical four-panel and current single-panel layouts; check DIN and the wiring order against `MatrixLayout.h`. |
+| Frozen spectrum or failed music exit | After 500 ms without valid frames, check for decay every 30 ms. Send `0` with CR or LF to exit over UART. Blinker E/F are blocked in mode `15`. |
 | No faces or missing `cv2.face` | Supply local images and a contrib build; verify 100×100 grayscale crops and retraining. |
 | Camera/UART busy | Run face/gesture separately; inspect camera 0, service ownership, permissions, and shared ground. |
 | Voice answers without light change | Trace server result, MCP arguments, UART output, WROOM receipt, and suppression logic separately. |
