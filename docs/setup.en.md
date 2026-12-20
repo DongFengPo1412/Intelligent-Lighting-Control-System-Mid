@@ -4,7 +4,7 @@
 
 [Structure](#structure) · [Hardware](#hardware) · [WROOM](#wroom) · [S3](#s3) · [Jetson](#jetson) · [Operation checks](#operation) · [Troubleshooting](#troubleshooting)
 
-Verification covers 25 offline protocol, PCM buffering and game checks, a WROOM build and a review of the S3 source and configuration.
+Verification includes 31 WebAssembly checks, a TTS sequencing test, a WROOM firmware build and compilation of six S3 source files.
 
 <a id="structure"></a>
 

@@ -12,6 +12,7 @@ struct AudioStreamPacket {
     int frame_duration = 0;
     uint32_t timestamp = 0;
     std::vector<uint8_t> payload;
+    uint32_t spectrum_epoch = 0;  // Local playback metadata, never serialized.
 };
 
 struct BinaryProtocol2 {

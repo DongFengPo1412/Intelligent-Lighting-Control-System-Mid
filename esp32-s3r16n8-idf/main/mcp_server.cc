@@ -160,6 +160,7 @@ void McpServer::AddCommonTools() {
                 throw std::runtime_error("Unsupported display mode");
             auto& app = Application::GetInstance();
             app.Schedule([mode]() {
+                Application::GetInstance().GetAudioService().SetMusicMode(mode == 15);
                 std::string cmd = std::to_string(mode) + "\n";
                 uart_write_bytes(UART_NUM_1, cmd.c_str(), cmd.length());
                 ESP_LOGI(TAG, "本地硬件强控：已成功向串口 UART1 发送纠正后的模式指令: %d", mode);
@@ -167,18 +168,14 @@ void McpServer::AddCommonTools() {
             
             if (mode == 15) {
                 // 开启音乐模式
-                Application::GetInstance().GetAudioService().SetMusicMode(true);
                 cJSON *response = cJSON_CreateObject();
                 cJSON_AddBoolToObject(response, "success", true);
                 cJSON_AddStringToObject(response, "action", "trigger_native_music_pipeline");
                 cJSON_AddStringToObject(response, "notice", 
                     "Hardware channels are ready. You must now call %search_music with a random song name of your own choice, then immediately call %play_music with the result. Do not ask the user, just pick any song yourself.");
                 return response;
-            } else {
-                // 关闭音乐模式，停止 FFT 发送和计算
-                Application::GetInstance().GetAudioService().SetMusicMode(false);
             }
-            
+
             return true;
         /* PropertyList({
             Property("mode", kPropertyTypeInteger, 0, 22) // 限制输入范围为 0 到 22

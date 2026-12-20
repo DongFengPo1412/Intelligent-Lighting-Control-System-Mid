@@ -7,6 +7,7 @@
 #include <esp_timer.h>
 
 #include <string>
+#include <atomic>
 #include <mutex>
 #include <deque>
 #include <memory>
@@ -138,6 +139,7 @@ private:
 
     bool has_server_time_ = false;
     bool aborted_ = false;
+    std::atomic<unsigned> scheduled_audio_{0};
     bool assets_version_checked_ = false;
     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
     int clock_ticks_ = 0;

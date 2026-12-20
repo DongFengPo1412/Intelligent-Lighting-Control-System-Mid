@@ -157,7 +157,7 @@ void AudioService::Initialize(AudioCodec* codec) {
 }
 
 void AudioService::Start() {
-    is_music_mode_ = false;
+    SetMusicMode(false);
     service_stopped_ = false;
     xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING | AS_EVENT_WAKE_WORD_RUNNING | AS_EVENT_AUDIO_PROCESSOR_RUNNING);
 
@@ -202,7 +202,7 @@ void AudioService::Start() {
 }
 
 void AudioService::Stop() {
-    is_music_mode_ = false;
+    SetMusicMode(false);
     esp_timer_stop(audio_power_timer_);
     service_stopped_ = true;
     xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING |
@@ -210,6 +210,7 @@ void AudioService::Stop() {
         AS_EVENT_AUDIO_PROCESSOR_RUNNING);
 
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    ++decoder_epoch_;
     audio_encode_queue_.clear();
     audio_decode_queue_.clear();
     audio_playback_queue_.clear();
@@ -354,15 +355,12 @@ void AudioService::AudioOutputTask() {
 
         codec_->OutputData(task->pcm);
 
-// ==================== 【真FFT音律拦截中枢 - 完全体流畅无抖动版】====================
-if (!task->pcm.empty() && is_music_mode_) {
+// The audio task exclusively owns the partial window and beat history.
+if ((task->spectrum_epoch & 1u) && task->spectrum_epoch == spectrum_epoch_.load()) {
     const int FFT_SIZE = 512;
-    // 🌟【限速优化】：既然我们采用了“新鲜数据全包干”策略，直接将 SEND_EVERY 设为 1
-    // 腾出全部主频算力保证音频解码线程拥有最高优先级
-    const int SEND_EVERY = 1; 
-
-    static std::vector<int16_t> fft_accum;
-    static int frame_skip_counter = 0;
+    static int16_t fft_accum[FFT_SIZE];
+    static int fft_fill = 0;
+    static uint32_t window_epoch = 0;
     static float hann_win[FFT_SIZE];
     static bool hann_ready = false;
     static float peak_tracker = 0.01f;
@@ -374,15 +372,19 @@ if (!task->pcm.empty() && is_music_mode_) {
         hann_ready = true;
     }
 
-    // 🌟🌟🌟【核心修复：滑动窗口追加与防溢出保护机制】🌟🌟🌟
-    // 将新到来的 PCM 样本追加到缓冲区，如果积压超过了 3 个完整窗口，裁剪掉多余 of 旧数据
-    fft_accum.insert(fft_accum.end(), task->pcm.begin(), task->pcm.end());
-    if ((int)fft_accum.size() > FFT_SIZE * 3) {
-        fft_accum.erase(fft_accum.begin(), fft_accum.end() - FFT_SIZE * 2);
+    if (window_epoch != task->spectrum_epoch) {
+        window_epoch = task->spectrum_epoch;
+        fft_fill = 0;
+        prev_low_energy = 0.0f;
+        peak_tracker = 0.01f;
     }
 
-    // Process each retained 512-sample window and carry any tail to the next packet.
-    while ((int)fft_accum.size() >= FFT_SIZE) {
+    // Consume all complete windows without truncating a large input packet.
+    for (int16_t sample : task->pcm) {
+        fft_accum[fft_fill++] = sample;
+        if (fft_fill < FFT_SIZE) continue;
+        fft_fill = 0;
+        if (window_epoch != spectrum_epoch_.load()) break;
         // Silence resets the display and beat tracker for this window only.
         float sum_sq = 0.0f;
         for (int i = 0; i < FFT_SIZE; i++) {
@@ -394,19 +396,10 @@ if (!task->pcm.empty() && is_music_mode_) {
         if (rms < 0.005f) {
             static const char kSilenceFrame[] = "f,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0\n";
             uart_write_bytes(UART_NUM_1, kSilenceFrame, sizeof(kSilenceFrame) - 1);
-            fft_accum.erase(fft_accum.begin(), fft_accum.begin() + FFT_SIZE);
             prev_low_energy = 0.0f;
             peak_tracker = 0.01f;
             continue;
         }
-
-        // 限速控制
-        frame_skip_counter++;
-        if (frame_skip_counter < SEND_EVERY) {
-            fft_accum.erase(fft_accum.begin(), fft_accum.begin() + FFT_SIZE);
-            continue; 
-        }
-        frame_skip_counter = 0;
 
         // FFT计算
         static float fft_buf[FFT_SIZE * 2];
@@ -487,12 +480,7 @@ if (!task->pcm.empty() && is_music_mode_) {
                  bands[8],  bands[9],  bands[10], bands[11],
                  bands[12], bands[13], bands[14], bands[15]);
 
-        // 🌟【核心修复：滑动窗口移位】🌟
-        fft_accum.erase(fft_accum.begin(), fft_accum.begin() + FFT_SIZE);
     }
-
-} else if (!is_music_mode_) {
-    // 非音乐模式静置
 }
 
         /* Update the last output time */
@@ -503,7 +491,7 @@ if (!task->pcm.empty() && is_music_mode_) {
         /* Record the timestamp for server AEC */
         if (task->timestamp > 0) {
             lock.lock();
-            timestamp_queue_.push_back(task->timestamp);
+            if (task->decoder_epoch == decoder_epoch_) timestamp_queue_.push_back(task->timestamp);
         }
 #endif
     }
@@ -527,12 +515,20 @@ void AudioService::OpusCodecTask() {
         if (!audio_decode_queue_.empty() && audio_playback_queue_.size() < MAX_PLAYBACK_TASKS_IN_QUEUE) {
             auto packet = std::move(audio_decode_queue_.front());
             audio_decode_queue_.pop_front();
+            // Match ResetDecoder's queue -> decoder lock order. A reset can
+            // invalidate this packet between decoding and publication.
+            const auto epoch = decoder_epoch_;
+            decoding_ = true;
+            std::unique_lock<std::mutex> decoder_lock(decoder_mutex_);
             audio_queue_cv_.notify_all();
             lock.unlock();
 
             auto task = std::make_unique<AudioTask>();
             task->type = kAudioTaskTypeDecodeToPlaybackQueue;
             task->timestamp = packet->timestamp;
+            task->decoder_epoch = epoch;
+            task->spectrum_epoch = packet->spectrum_epoch;
+            bool decoded = false;
 
             SetDecodeSampleRate(packet->sample_rate, packet->frame_duration);
             if (opus_decoder_ != nullptr) {
@@ -549,9 +545,7 @@ void AudioService::OpusCodecTask() {
                     .decoded_size = 0,
                 };
                 esp_audio_dec_info_t dec_info = {};
-                std::unique_lock<std::mutex> decoder_lock(decoder_mutex_);
                 auto ret = esp_opus_dec_decode(opus_decoder_, &raw, &out_frame, &dec_info);
-                decoder_lock.unlock();
                 if (ret == ESP_AUDIO_ERR_OK) {
                     task->pcm.resize(out_frame.decoded_size / sizeof(int16_t));
                     if (decoder_sample_rate_ != codec_->output_sample_rate() && output_resampler_ != nullptr) {
@@ -564,19 +558,21 @@ void AudioService::OpusCodecTask() {
                         resampled.resize(actual_output);
                         task->pcm = std::move(resampled);
                     }
-                    lock.lock();
-                    audio_playback_queue_.push_back(std::move(task));
-                    audio_queue_cv_.notify_all();
-                    debug_statistics_.decode_count++;
+                    decoded = true;
                 } else {
                     ESP_LOGE(TAG, "Failed to decode audio after resize, error code: %d", ret);
-                    lock.lock();
                 }
             } else {
                 ESP_LOGE(TAG, "Audio decoder is not configured");
-                lock.lock();
             }
-            debug_statistics_.decode_count++;
+            decoder_lock.unlock();
+            lock.lock();
+            decoding_ = false;
+            if (decoded && epoch == decoder_epoch_ && !service_stopped_) {
+                audio_playback_queue_.push_back(std::move(task));
+                debug_statistics_.decode_count++;
+            }
+            audio_queue_cv_.notify_all();
         }
         /* Encode the audio to send queue */
         if (!audio_encode_queue_.empty() && audio_send_queue_.size() < MAX_SEND_PACKETS_IN_QUEUE) {
@@ -636,12 +632,11 @@ void AudioService::SetDecodeSampleRate(int sample_rate, int frame_duration) {
     if (decoder_sample_rate_ == sample_rate && decoder_duration_ms_ == frame_duration) {
         return;
     }
-    std::unique_lock<std::mutex> decoder_lock(decoder_mutex_);
+    // Caller holds decoder_mutex_ through resampling.
     if (opus_decoder_ != nullptr) {
         esp_opus_dec_close(opus_decoder_);
         opus_decoder_ = nullptr;
     }
-    decoder_lock.unlock();
     esp_opus_dec_cfg_t opus_dec_cfg = OPUS_DEC_CFG(sample_rate, frame_duration);
     auto ret = esp_opus_dec_open(&opus_dec_cfg, sizeof(esp_opus_dec_cfg_t), &opus_decoder_);
     if (opus_decoder_ == nullptr) {
@@ -699,6 +694,7 @@ bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> pa
             return false;
         }
     }
+    packet->spectrum_epoch = spectrum_epoch_.load();
     audio_decode_queue_.push_back(std::move(packet));
     audio_queue_cv_.notify_all();
     return true;
@@ -842,13 +838,13 @@ void AudioService::PlaySound(const std::string_view& ogg) {
 
 bool AudioService::IsIdle() {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
-    return audio_encode_queue_.empty() && audio_decode_queue_.empty() && audio_playback_queue_.empty() && audio_testing_queue_.empty();
+    return !decoding_ && audio_encode_queue_.empty() && audio_decode_queue_.empty() && audio_playback_queue_.empty() && audio_testing_queue_.empty();
 }
 
 void AudioService::WaitForPlaybackQueueEmpty() {
     std::unique_lock<std::mutex> lock(audio_queue_mutex_);
     audio_queue_cv_.wait(lock, [this]() { 
-        return service_stopped_ || (audio_decode_queue_.empty() && audio_playback_queue_.empty()); 
+        return service_stopped_ || (!decoding_ && audio_decode_queue_.empty() && audio_playback_queue_.empty());
     });
 }
 
@@ -858,6 +854,9 @@ void AudioService::ResetDecoder() {
     if (opus_decoder_ != nullptr) {
         esp_opus_dec_reset(opus_decoder_);
     }
+    if (output_resampler_) esp_ae_rate_cvt_reset(output_resampler_);
+    ++decoder_epoch_;
+    spectrum_epoch_ += 2;  // Keep the current mode, start a fresh FFT window.
     decoder_lock.unlock();
     timestamp_queue_.clear();
     audio_decode_queue_.clear();

@@ -496,9 +496,19 @@ void Application::InitializeProtocol() {
     });
     
     protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
-        if (GetDeviceState() == kDeviceStateSpeaking) {
-            audio_service_.PushPacketToDecodeQueue(std::move(packet));
+        // Use the same FIFO as tts/start and tts/stop. Bound packets waiting
+        // for the main task even when the network runs ahead of playback.
+        if (scheduled_audio_.fetch_add(1) >= MAX_DECODE_PACKETS_IN_QUEUE) {
+            --scheduled_audio_;
+            return;
         }
+        auto pending = std::make_shared<std::unique_ptr<AudioStreamPacket>>(std::move(packet));
+        Schedule([this, pending]() {
+            --scheduled_audio_;
+            if (!aborted_ && GetDeviceState() == kDeviceStateSpeaking) {
+                audio_service_.PushPacketToDecodeQueue(std::move(*pending));
+            }
+        });
     });
     
     protocol_->OnAudioChannelOpened([this, codec, &board]() {
@@ -525,8 +535,11 @@ void Application::InitializeProtocol() {
             auto state = cJSON_GetObjectItem(root, "state");
             if (strcmp(state->valuestring, "start") == 0) {
                 Schedule([this]() {
-                    aborted_ = false;
-                    SetDeviceState(kDeviceStateSpeaking);
+                    if (SetDeviceState(kDeviceStateSpeaking)) {
+                        // Finish the reset before the first queued packet is handled.
+                        audio_service_.ResetDecoder();
+                        aborted_ = false;
+                    }
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
                 Schedule([this]() {
@@ -914,7 +927,6 @@ void Application::HandleStateChangedEvent() {
                 // Only AFE wake word can be detected in speaking mode
                 audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
             }
-            audio_service_.ResetDecoder();
             break;
         case kDeviceStateWifiConfiguring:
             audio_service_.EnableVoiceProcessing(false);

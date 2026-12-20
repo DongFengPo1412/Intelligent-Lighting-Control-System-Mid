@@ -4,7 +4,7 @@
 
 [構成](#structure) · [ハードウェア](#hardware) · [WROOM](#wroom) · [S3](#s3) · [Jetson](#jetson) · [操作確認](#operation) · [問題の切分け](#troubleshooting)
 
-通信・PCM バッファ・ゲームのオフライン試験 25 件と WROOM のビルドを実施し、S3 のソースと設定を確認しました。
+WebAssembly のテスト 31 件、TTS の処理順序の回帰テスト、WROOM ファームウェアのビルド、S3 のソースファイル 6 本のコンパイルを実施しました。
 
 <a id="structure"></a>
 

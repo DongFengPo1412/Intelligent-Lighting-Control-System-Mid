@@ -95,6 +95,8 @@ struct AudioTask {
     AudioTaskType type;
     std::vector<int16_t> pcm;
     uint32_t timestamp;
+    uint32_t spectrum_epoch = 0;
+    uint32_t decoder_epoch = 0;
 };
 
 struct DebugStatistics {
@@ -136,8 +138,11 @@ public:
     bool ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples);
     void ResetDecoder();
     void SetModelsList(srmodel_list_t* models_list);
-    void SetMusicMode(bool enable) { is_music_mode_ = enable; }
-    bool GetMusicMode() const { return is_music_mode_; }
+    void SetMusicMode(bool enable) {
+        std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+        if (enable != GetMusicMode()) ++spectrum_epoch_;
+    }
+    bool GetMusicMode() const { return (spectrum_epoch_.load() & 1u) != 0; }
 
 
 
@@ -186,7 +191,10 @@ private:
     std::atomic<bool> voice_detected_{false};
     std::atomic<bool> service_stopped_{true};
     std::atomic<bool> audio_input_need_warmup_{false};
-    std::atomic<bool> is_music_mode_{false};
+    // Odd epochs enable FFT. Each change invalidates pending PCM and tail samples.
+    std::atomic<uint32_t> spectrum_epoch_{0};
+    uint32_t decoder_epoch_ = 0;  // Protected by audio_queue_mutex_.
+    bool decoding_ = false;
 
     esp_timer_handle_t audio_power_timer_ = nullptr;
     std::chrono::steady_clock::time_point last_input_time_;

@@ -16,46 +16,34 @@ def function(source,name):
 
 
 def spectrum_fixture(audio):
-    # Exercise the actual buffering and RMS branch up to the DSP boundary.
-    # Use a bounded test queue in place of std::vector on freestanding Wasm.
-    start=audio.index('fft_accum.insert(')
+    # Execute the production window and RMS branch. Replace only hardware/DSP.
+    start=audio.index('if ((task->spectrum_epoch')
     dsp=audio.index('static float fft_buf[',start)
-    consume=audio.index('fft_accum.erase(',dsp)
     return r'''
 namespace Spectrum {
 struct Samples {
     int16_t data[2048];
     int count;
-    int size() const { return count; }
     int16_t* begin() { return data; }
     int16_t* end() { return data+count; }
-    int16_t operator[](int i) const { return data[i]; }
-    void insert(int16_t*,int16_t* first,int16_t* last) {
-        while(first!=last)data[count++]=*first++;
-    }
-    void erase(int16_t* first,int16_t* last) {
-        int n=last-first;
-        while(last!=end())*first++=*last++;
-        count-=n;
-    }
-    void clear(){count=0;}
 };
-struct Task { Samples pcm; } input;
-Samples fft_accum;
-int events;
+struct Task { Samples pcm; uint32_t spectrum_epoch; } input;
+struct Epoch { uint32_t value; uint32_t load(){return value;} } spectrum_epoch_={1};
+int events,tail;
 const int UART_NUM_1=1;
 float sqrtf(float x) {return __builtin_sqrtf(x);}
+void dsps_wind_hann_f32(float*,int){}
+void dsps_fft2r_init_fc32(float*,int){}
 void uart_write_bytes(int,const char*,int) {events=10*events+1;}
-void feed(int length,int start,int stop) {
+void feed(int length,int start,int stop,uint32_t epoch=1) {
     Task* task=&input;
+    task->spectrum_epoch=epoch;
     task->pcm.count=length;
     for(int i=0;i<length;++i)task->pcm.data[i]=(i>=start&&i<stop)?2048:0;
-    const int FFT_SIZE=512,SEND_EVERY=1;
-    int frame_skip_counter=0;
-    float prev_low_energy=0,peak_tracker=0.01f;
     '''+audio[start:dsp]+'''
         events=10*events+2; // reached the FFT
-        '''+audio[consume:audio.index(';',consume)+1]+'''
+    }
+    tail=fft_fill;
     }
 }
 }
@@ -147,15 +135,46 @@ extern "C" int run_tests(){
     // Event 1 = silent frame. Event 2 = a window reached the FFT.
     using namespace Spectrum;
     feed(1024,512,1024);
-    if(events!=12 || fft_accum.size()!=0)return 21;
+    if(events!=12 || tail!=0)return 21;
     events=0;feed(1024,0,512);
-    if(events!=21 || fft_accum.size()!=0)return 22;
+    if(events!=21 || tail!=0)return 22;
     events=0;feed(768,512,768);
-    if(events!=1 || fft_accum.size()!=256)return 23;
+    if(events!=1 || tail!=256)return 23;
     feed(256,0,256);
-    if(events!=12 || fft_accum.size()!=0)return 24;
+    if(events!=12 || tail!=0)return 24;
     events=0;feed(1536,512,1024);
-    if(events!=121 || fft_accum.size()!=0)return 25;
+    if(events!=121 || tail!=0)return 25;
+    // Two 60 ms packets at 24 kHz consume five windows, retaining 320 samples.
+    events=0;feed(1440,1024,1440);
+    if(events!=11 || tail!=416)return 26;
+    events=0;feed(1440,0,416);
+    if(events!=221 || tail!=320)return 27;
+    // A rapid music off/on invalidates both a queued packet and the old tail.
+    events=0;feed(512,0,512);
+    if(tail!=320 || events!=2)return 28;
+    ++spectrum_epoch_.value;
+    events=0;feed(512,0,512,2);
+    ++spectrum_epoch_.value;
+    feed(512,0,512,1);
+    if(events)return 29;
+    feed(512,0,0,3);
+    if(events!=1 || tail!=0)return 30;
+    // Compare every emitted window to an independent sample counter.
+    int fill=0,voiced=0;
+    for(int packet=0;packet<500;packet++){
+        int n=packet<100?1440:1+(packet*631)%2048;
+        int stop=packet<100?416:(packet*97)%n;
+        int expected=0;
+        for(int i=0;i<n;i++){
+            voiced+=i<stop;
+            if(++fill==512){
+                expected=10*expected+(voiced>=4?2:1);
+                fill=voiced=0;
+            }
+        }
+        events=0;feed(n,0,stop,3);
+        if(events!=expected || tail!=fill)return 31;
+    }
     return 0;
 }
 '''
@@ -163,7 +182,7 @@ extern "C" int run_tests(){
     out.mkdir(parents=True,exist_ok=True);cpp=out/'logic.cpp';wasm=out/'logic.wasm'
     cpp.write_text(pre+core+tests,encoding='utf-8');env=os.environ.copy();env['TMP']=env['TEMP']=str(out.resolve())
     subprocess.run([a.clang,'--target=wasm32','-std=c++11','-fno-builtin','-nostdlib','-nostdinc++','--sysroot='+a.sysroot,'-I',str(board),'-Wl,--no-entry','-Wl,--export=run_tests',str(cpp),'-o',str(wasm)],check=True,env=env)
-    js='WebAssembly.instantiate(require("fs").readFileSync(process.argv[1])).then(x=>{let n=x.instance.exports.run_tests();console.log({cases:25,failedCase:n});process.exitCode=n;})'
+    js='WebAssembly.instantiate(require("fs").readFileSync(process.argv[1])).then(x=>{let n=x.instance.exports.run_tests();console.log({cases:31,failedCase:n});process.exitCode=n;})'
     subprocess.run([a.node,'-e',js,str(wasm)],check=True)
 
 
