@@ -18,7 +18,7 @@ These notes primarily follow current repository source. Course demonstrations, d
 | WROOM entry | [Main sketch](../esp32-wroom-32-arduino/esp32-wroom-32-arduino.ino) | Wi-Fi/Blinker startup, three serial inputs, mode initialization, display updates. |
 | Display | [MatrixLayout.h](../esp32-wroom-32-arduino/MatrixLayout.h), [DisplayManager.h](../esp32-wroom-32-arduino/DisplayManager.h) | Shared serpentine mapping, pixels, glyphs, faces, display presets 1–14. |
 | Spectrum renderer | [SpectrumManager.h](../esp32-wroom-32-arduino/SpectrumManager.h) | Seventeen-integer parsing, column decay, bottom-up drawing, beat-color overlay. |
-| Games/phone | [GameEngine.h](../esp32-wroom-32-arduino/GameEngine.h), [BlinkerManager.h](../esp32-wroom-32-arduino/BlinkerManager.h) | Snake, Tetris, two-digit scores, six button callbacks. |
+| Games/phone | [GameEngine.h](../esp32-wroom-32-arduino/GameEngine.h), [BlinkerManager.h](../esp32-wroom-32-arduino/BlinkerManager.h) | Snake, Tetris, scores up to 9999, six button callbacks. |
 | Vision | [run_gesture2.py](../jetson-nano-py36/run_gesture2.py), [face_system_cn.py](../jetson-nano-py36/face_system_cn.py) | Separate gesture and face-enrollment programs emitting UART mode numbers. |
 
 The maintained repository uses the single 16×16 mapping and includes protocol, silence-decay and game-boundary fixes. A complete WROOM build has passed; S3 has not been fully built, and neither maintained firmware has been reflashed or hardware-tested. Course photographs and the desktop LightSystem3 copy record the historical four-tile hardware and do not validate the single-panel revision.
@@ -117,11 +117,11 @@ Examples: (0,0)→0, (15,0)→15, (0,1)→31, (15,1)→16. This does not match t
 
 ### Game mechanics and limits
 
-Snake now selects food from bounded unoccupied cells, preserves the old tail when growing, and ends at full capacity. A direction request is applied once per tick and cannot reverse the last committed direction. The 450 ms initial/80 ms minimum intervals, two-digit display and Tetris rules remain; these fixes are not performance measurements.
+Snake now selects food from bounded unoccupied cells, preserves the old tail when growing, and ends at full capacity. A direction request is applied once per tick and cannot reverse the last committed direction. The 450 ms initial/80 ms minimum intervals and Tetris rules remain; these fixes are not performance measurements.
 
 Tetris stores a 16×16 array and uses x=3..12 as a ten-column playfield with side walls. Seven shapes have four stored rotations. Collision checks horizontal bounds, floor, and settled cells. Initial drop interval is 800 ms; each cleared row adds one point and subtracts 30 ms, down to 100 ms. A cleared row is rechecked after shifting. W rotates, S moves down one cell, and A/D move sideways. Wall kicks, hard drop, and rotation interpolation are absent.
 
-`drawGameScore` renders two glyphs, effectively the last two score digits. Initialization runs only when `currentMode != lastMode` on entering 19/21; sending the same active mode again does not restart a game.
+`drawGameScore` keeps two digits below 100, then uses three or four digits up to 9999. Higher scores display as 9999 without changing the game counter. `initializeSelectedMode` starts a game on entry or when that game has just ended, even if the score frame has not run yet. A repeated start during play preserves the current game.
 
 <a id="vision"></a>
 
@@ -161,7 +161,7 @@ With one-digit beat and bands 0–15, valid spectrum text occupies roughly 36–
 
 ## Validation scope, known issues, and further work
 
-Static call/configuration/version checks, fourteen offline protocol/game cases and a complete WROOM build have passed. S3 has not been fully built; no reflashing, model training or end-to-end hardware test was performed. Historical demonstrations do not validate the current revision.
+Verification covers 20 offline protocol and game checks, a WROOM build and a review of the S3 source and configuration.
 
 | Area | Current implementation or limit | Validation boundary |
 | :--- | :--- | :--- |
@@ -170,7 +170,7 @@ Static call/configuration/version checks, fourteen offline protocol/game cases a
 | Pins | S3 TX17→WROOM RX16; reverse UART disabled. | Disconnect the old reverse wire; GPIO18 belongs to the lamp controller. |
 | Panel revision | Current single-panel mapping differs from historical tiled photographs. | No physical panel validation. |
 | S3 environment | IDF>=5.5.2; sdkconfig, lock and managed_components are untracked. | No full S3 build; clean-clone setup/assets remain required. |
-| Games | Food exclusion, old-tail growth, full board and turning fixed; scoring remains two-digit. | Fourteen protocol/game cases are not hardware acceptance. |
+| Games | Food placement, growth, turning and immediate restarts | Tests cover the score digits and both restart paths. |
 | Vision | Scripts still share camera/serial; face samples/models are not distributed. | No unified arbitration or new recognition results. |
 
 Previous precise latency, 100% delivery, 0% accidental switching, endurance testing, electrical isolation, a rated 3 A supply and nanosecond mapping lack reproducible records and are not claimed. Next steps are the S3 build and actual board configuration, followed by recorded panel version, UART wiring, input cases, timing and recognition trials. Library capabilities are not project benchmarks.
@@ -179,6 +179,6 @@ Course slides list Liu, Zhang, and Yang with broad roles; Bluetooth, enclosure, 
 
 The 2026-10 revision sends beat plus sixteen bands in silence frames and validates spectrum field count/ranges before updating. After 500 ms without a valid frame, decay continues every 30 ms; zero input no longer forces a lit bottom row. Serial reception uses a fixed 96-byte buffer, drops oversized frames through the delimiter, permits modes 0–16 and 19–22, and requires CR/LF from every sender. Explicit valid mode commands, including 0, can exit music immediately instead of being discarded by the old guard.
 
-Fourteen offline cases compile the real protocol header/game functions to WebAssembly and pass: modes, silence, malformed/range/overflow frames and game boundaries. S3 was not fully built and no flashing, UART connection or fresh demonstration test occurred; the maintenance report records the WROOM build outcome separately.
+20 WebAssembly checks cover the protocol parser, silence and malformed frames, Snake boundaries, and immediate restarts in both games. The score test compares the 16×16 output against the digit font for every score from 0 to 9,999 and both out-of-range neighbors.
 
-The WROOM build passes with Arduino ESP32 3.3.8, FastLED 3.9.15, Blinker 0.3.10230510 and ArduinoJson 7.4.3: application 1348101 bytes, static RAM 60588 bytes. It uses a 4 MiB Flash configuration and the official `min_spiffs` partition (1966080-byte application limit), without verifying physical Flash capacity. The default app partition is too small; confirm hardware and partitioning before upload. FastLED 3.10.5 triggered a compiler internal error here; 3.9.15 passed in isolation without changing global libraries.
+With placeholder credentials, Arduino ESP32 3.3.8, FastLED 3.9.15, Blinker 0.3.10230510 and ArduinoJson 7.4.3, the WROOM build uses 1,348,209 bytes of program storage and 60,588 bytes of static RAM. This build uses 4 MiB Flash and `min_spiffs` (1,966,080 bytes for the application). Check the board capacity and partition scheme before uploading.

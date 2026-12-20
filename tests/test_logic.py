@@ -18,6 +18,8 @@ def function(source,name):
 def run(a,out):
     root=Path(__file__).parents[1];board=root/'esp32-wroom-32-arduino'
     game=(board/'GameEngine.h').read_text(encoding='utf-8')
+    sketch=(board/(board.name+'.ino')).read_text(encoding='utf-8')
+    display=(board/'DisplayManager.h').read_text(encoding='utf-8')
     audio=(root/'esp32-s3r16n8-idf/main/audio/audio_service.cc').read_text(encoding='utf-8')
     silence=re.search(r'kSilenceFrame\[\] = "([^"]+)"',audio).group(1).replace('\\n','')
     pre=r'''
@@ -27,11 +29,26 @@ int currentMode=19,snakeX[256],snakeY[256],snakeLen,sDx,sDy,foodX,foodY,snakeSco
 unsigned long now=0,lastSnakeUpdate=0; bool snakeStarted=true;
 unsigned long millis(){return now;} int random(int n){return n-1;}int max(int a,int b){return a>b?a:b;}
 char pendingSnakeDirection=0;
-struct CRGB{enum{Red,Lime,Green};};
-struct LEDs{void clear(){}} FastLED;
-void drawPixel(int,int,int){}
+#include <stdint.h>
+#define PROGMEM
+enum CRGB {Red,Lime,Green,White};
+uint16_t rowBits[16];bool pixelError=false;
+struct LEDs{void clear(){memset(rowBits,0,sizeof(rowBits));}} FastLED;
+void drawPixel(int x,int y,CRGB color){
+    if(x<0||x>=16||y<0||y>=16){pixelError=true;return;}
+    if(color==White)rowBits[y]|=1u<<x;
+}
+int lastMode=19,tetrisScore,tetrisSpeed,pType,pRot,pX,pY;
+bool tetrisStarted=false;
+uint8_t tetrisField[16][16];
+unsigned long lastTetUpdate;
+void printModeName(int){}
 '''
-    core='\n'.join(function(game,n) for n in ('requestSnakeDirection','placeSnakeFood','initSnake','runSnake'))
+    core=display[display.index('const uint8_t PROGMEM numFont'):display.index('};',display.index('numFont'))+2]
+    core+=function(display,'drawDigit')
+    core+=game[game.index('const int BOARD_LEFT'):game.index('inline void drawGameScore')]
+    core+='\n'.join(function(game,n) for n in ('drawGameScore','requestSnakeDirection','placeSnakeFood','initSnake','runSnake','checkTetCol','spawnTetrisPiece','initTetris'))
+    core+=function(sketch,'initializeSelectedMode')
     tests=r'''
 extern "C" int run_tests(){
     using namespace LightingProtocol;int beat=-1,b[16],mode=-1;
@@ -53,8 +70,32 @@ extern "C" int run_tests(){
     for(int i=0;i<254;i++){snakeX[i+1]=i%16;snakeY[i+1]=i/16;}
     sDx=1;sDy=0;foodX=15;foodY=15;snakeScore=0;snakeSpeed=1;now=10;
     runSnake();if(snakeLen!=256||snakeStarted||currentMode!=20||snakeScore!=1)return 13;
-    initSnake();foodX=15;foodY=15;now+=500;requestSnakeDirection('W');requestSnakeDirection('A');
+    // A same-game start arrives before the score mode can update lastMode.
+    currentMode=19;initializeSelectedMode();
+    if(!snakeStarted||snakeLen!=3||snakeScore!=0)return 15;
+    foodX=15;foodY=15;now+=500;requestSnakeDirection('W');requestSnakeDirection('A');
     runSnake();if(sDx!=1||sDy!=0||snakeX[0]!=6)return 14;
+    snakeScore=42;initializeSelectedMode();
+    if(snakeScore!=42)return 16;
+    currentMode=21;initializeSelectedMode();
+    tetrisScore=120;memset(tetrisField,1,sizeof(tetrisField));spawnTetrisPiece();
+    if(tetrisStarted||currentMode!=22||lastMode!=21)return 17;
+    currentMode=21;initializeSelectedMode();
+    if(!tetrisStarted||tetrisScore||tetrisField[0][0])return 18;
+    tetrisScore=101;initializeSelectedMode();if(tetrisScore!=101)return 19;
+    // Compare every lit pixel to the source font, including both display limits.
+    for(int score=-1;score<=10000;score++){
+        drawGameScore(score);
+        int n=score<0?0:(score>9999?9999:score);
+        int right=n<100?9:(n<1000?10:12);
+        int step=n<100?5:4;
+        uint16_t expected[16]={};
+        for(int x=right;x>=0;x-=step,n/=10){
+            for(int y=0;y<5;y++)for(int j=0;j<3;j++)
+                if(numFont[n%10][y]&(4>>j))expected[5+y]|=1u<<(x+j);
+        }
+        for(int y=0;y<16;y++)if(pixelError||rowBits[y]!=expected[y])return 20;
+    }
     return 0;
 }
 '''
@@ -62,7 +103,7 @@ extern "C" int run_tests(){
     out.mkdir(parents=True,exist_ok=True);cpp=out/'logic.cpp';wasm=out/'logic.wasm'
     cpp.write_text(pre+core+tests,encoding='utf-8');env=os.environ.copy();env['TMP']=env['TEMP']=str(out.resolve())
     subprocess.run([a.clang,'--target=wasm32','-std=c++11','-fno-builtin','-nostdlib','-nostdinc++','--sysroot='+a.sysroot,'-I',str(board),'-Wl,--no-entry','-Wl,--export=run_tests',str(cpp),'-o',str(wasm)],check=True,env=env)
-    js='WebAssembly.instantiate(require("fs").readFileSync(process.argv[1])).then(x=>{let n=x.instance.exports.run_tests();console.log({cases:14,failedCase:n});process.exitCode=n;})'
+    js='WebAssembly.instantiate(require("fs").readFileSync(process.argv[1])).then(x=>{let n=x.instance.exports.run_tests();console.log({cases:20,failedCase:n});process.exitCode=n;})'
     subprocess.run([a.node,'-e',js,str(wasm)],check=True)
 
 

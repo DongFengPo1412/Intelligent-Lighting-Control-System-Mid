@@ -4,7 +4,7 @@
 
 [Structure](#structure) · [Hardware](#hardware) · [WROOM](#wroom) · [S3](#s3) · [Jetson](#jetson) · [Operation checks](#operation) · [Troubleshooting](#troubleshooting)
 
-Fourteen offline protocol/game cases and the complete WROOM build pass. S3 receives source inspection only. No hardware, training or end-to-end test occurred; historical demonstrations do not validate the maintenance revision.
+Verification covers 20 offline protocol and game checks, a WROOM build and a review of the S3 source and configuration.
 
 <a id="structure"></a>
 
@@ -66,7 +66,7 @@ Power devices according to their actual circuits and share the signal reference 
 
 ## WROOM build configuration
 
-The WROOM build passes with Arduino ESP32 3.3.8, FastLED 3.9.15, Blinker 0.3.10230510 and ArduinoJson 7.4.3: application 1348101 bytes, static RAM 60588 bytes. It uses a 4 MiB Flash configuration and the official `min_spiffs` partition (1966080-byte application limit), without verifying physical Flash capacity. The default app partition is too small; confirm hardware and partitioning before upload. FastLED 3.10.5 triggered a compiler internal error here; 3.9.15 passed in isolation without changing global libraries.
+Use the library versions and build command below. The default application partition is too small. Select `min_spiffs` on a compatible 4 MiB board.
 
 Keep [Config.h](../esp32-wroom-32-arduino/Config.h). Create a same-directory `Config.private.h`, excluded by `.gitignore`:
 
@@ -132,7 +132,7 @@ The command requests red; it is not a hardware ACK. Confirm WROOM logs and the p
 ## Per-path checks
 
 1. **Matrix/USB:** at 115200 on WROOM, send newline-terminated `1`, `2`, `3`, `0`; observe red, blue, green, off, and coordinate orientation.
-2. **Phone games:** E enters Snake; W/S/A/D steer. F enters Tetris; W rotates, S steps down, A/D move sideways. Observe two-digit scores after game over. Repeating the active mode does not reinitialize it.
+2. **Phone games** — E starts Snake. W/S/A/D steer. F starts Tetris. W rotates, S descends, A/D move sideways. The display caps at 9999. Press E or F after game over to restart. A repeated start for the active game preserves progress.
 3. **S3 speech:** verify the online session, then the actual `self.device.set_light_mode` call and UART output. A tool success return is not display confirmation.
 4. **Playback spectrum:** play server audio with music analysis enabled. Check for mode `15` and `f,` frames carrying a beat value and 16 bands. Silence should send 17 zeros. Mode `15` alone produces no FFT data.
 5. **Vision:** open hand 5, victory 6, fist 7; enrolled `ylk` red, `zzc` blue. Separately check target loss, person changes, serial failure, and competing inputs.
@@ -156,7 +156,7 @@ The 2026-10 revision sends beat plus sixteen bands in silence frames and validat
 
 Connect S3 GPIO17 TX to WROOM GPIO16 RX with signal ground. Reverse UART is unused: WROOM TX is -1 and S3 does not assign GPIO18 to RX. GPIO18 remains available to the lamp controller; remove the old WROOM-to-S3 reverse wire. Confirm the actual board wiring before operation.
 
-The WROOM build passes with Arduino ESP32 3.3.8, FastLED 3.9.15, Blinker 0.3.10230510 and ArduinoJson 7.4.3: application 1348101 bytes, static RAM 60588 bytes. It uses a 4 MiB Flash configuration and the official `min_spiffs` partition (1966080-byte application limit), without verifying physical Flash capacity. The default app partition is too small; confirm hardware and partitioning before upload. FastLED 3.10.5 triggered a compiler internal error here; 3.9.15 passed in isolation without changing global libraries.
+With placeholder credentials, Arduino ESP32 3.3.8, FastLED 3.9.15, Blinker 0.3.10230510 and ArduinoJson 7.4.3, the WROOM build uses 1,348,209 bytes of program storage and 60,588 bytes of static RAM. This build uses 4 MiB Flash and `min_spiffs` (1,966,080 bytes for the application). Check the board capacity and partition scheme before uploading.
 
 Set `$FastLedDir` to an isolated official FastLED 3.9.15 checkout and `$BuildDir` to an external build directory, both absolute paths; install the platform/other libraries listed above. The command only compiles. Confirm actual Flash capacity before upload.
 

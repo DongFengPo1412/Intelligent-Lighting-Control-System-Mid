@@ -38,7 +38,7 @@ The S3 handles the speech client and playback analysis; WROOM handles pixels, se
 | **Voice control** | XiaoZhi handles audio/session transport; `self.device.set_light_mode` converts server tool arguments into serial mode numbers. | Integrates an existing speech framework; no locally trained project LLM. Music search/playback requires server-side tools. |
 | **Effects and expressions** | FastLED fill, HSV, sinusoidal, and fading functions combined with custom pixel geometry. | Modes 1–14 include solid colors, rainbow, breathing, meteor, stars, rain, ripples, and faces; not all are animations. |
 | **Playback spectrum** | Hann window, 512-point FFT, sixteen band averages, normalization, and logarithmic amplitude compression on playback-queue PCM. | Visualizes speaker-bound audio rather than ambient sound; WROOM applies empirical decay and color overlays. |
-| **Two matrix games** | Snake implements wrapping, self-collision, and food-driven speed changes. Tetris implements seven shapes, rotation, collision, and line clearing. | Modes 19/21 enter the games; 20/22 display a two-digit score using 5×3 glyphs. |
+| **Two matrix games** | Snake implements wrapping, self-collision, and food-driven speed changes. Tetris implements seven shapes, rotation, collision, and line clearing. | Modes 19/21 start each game. Modes 20/22 show scores up to 9999 using 5×3 glyphs. Both games accept immediate restarts after game over. |
 | **Phone control** | `BLINKER_WIFI` binds W/S/A/D/E/F buttons. | Direction/rotation/down and two game launchers; no phone color picker or general effect-selector callback. |
 | **Gesture and face events** | Rules on MediaPipe Hands landmarks; Haar detection followed by OpenCV LBPH matching against enrolled images. | Open hand/victory/fist map to 5/6/7; enrolled names `ylk`/`zzc` map to 1/2, red/blue. |
 
@@ -61,7 +61,7 @@ Equations, band boundaries, game details, and protocol issues are in the [techni
 
 [Watch the course demonstration](https://www.bilibili.com/video/BV192GR6kEHy). These images and video illustrate the course prototype; they do not establish FFT latency, recognition accuracy, or performance of the current single-panel revision. Vision frames are included in the [technical notes](docs/technical-notes.en.md#vision).
 
-Fourteen offline protocol/game cases and the complete WROOM build pass. S3 receives source inspection only. No hardware, training or end-to-end test occurred; historical demonstrations do not validate the maintenance revision.
+Verification covers 20 offline protocol and game checks, a WROOM build and a review of the S3 source and configuration.
 
 ## Quick start
 
@@ -88,6 +88,6 @@ The 2026-10 revision sends beat plus sixteen bands in silence frames and validat
 
 Connect S3 GPIO17 TX to WROOM GPIO16 RX with signal ground. Reverse UART is unused: WROOM TX is -1 and S3 does not assign GPIO18 to RX. GPIO18 remains available to the lamp controller; remove the old WROOM-to-S3 reverse wire. Confirm the actual board wiring before operation.
 
-Fourteen offline cases compile the real protocol header/game functions to WebAssembly and pass: modes, silence, malformed/range/overflow frames and game boundaries. S3 was not fully built and no flashing, UART connection or fresh demonstration test occurred; the maintenance report records the WROOM build outcome separately.
+20 WebAssembly checks cover the protocol parser, silence and malformed frames, Snake boundaries, and immediate restarts in both games. The score test compares the 16×16 output against the digit font for every score from 0 to 9,999 and both out-of-range neighbors.
 
-The WROOM build passes with Arduino ESP32 3.3.8, FastLED 3.9.15, Blinker 0.3.10230510 and ArduinoJson 7.4.3: application 1348101 bytes, static RAM 60588 bytes. It uses a 4 MiB Flash configuration and the official `min_spiffs` partition (1966080-byte application limit), without verifying physical Flash capacity. The default app partition is too small; confirm hardware and partitioning before upload. FastLED 3.10.5 triggered a compiler internal error here; 3.9.15 passed in isolation without changing global libraries.
+With placeholder credentials, Arduino ESP32 3.3.8, FastLED 3.9.15, Blinker 0.3.10230510 and ArduinoJson 7.4.3, the WROOM build uses 1,348,209 bytes of program storage and 60,588 bytes of static RAM. This build uses 4 MiB Flash and `min_spiffs` (1,966,080 bytes for the application). Check the board capacity and partition scheme before uploading.

@@ -121,6 +121,18 @@ void setup() {
     Serial.println("--- [UESTC 智能灯阵执行端: WROOM-32 已启动] ---");
 }
 
+// A new start command can arrive before the score mode reaches lastMode.
+void initializeSelectedMode() {
+    if (currentMode == lastMode &&
+        !(currentMode == 19 && !snakeStarted) &&
+        !(currentMode == 21 && !tetrisStarted)) return;
+
+    printModeName(currentMode);
+    if (currentMode == 19) initSnake();
+    if (currentMode == 21) initTetris();
+    lastMode = currentMode;
+}
+
 void loop() {
     // 1. Blinker 物联网心跳
     if (blinkerInitialized) {
@@ -140,15 +152,8 @@ void loop() {
     // 3.5 监听 PC USB 调试串口 (Serial) 的指令
     handleUSBSerialCommunication();
 
-    // 4. 模式切换初始化调度 (仅在切换瞬间运行一次)
-    if (currentMode != lastMode) {
-        printModeName(currentMode); // 串口打印当前模式名称
-        
-        if(currentMode == 19) initSnake();
-        if(currentMode == 21) initTetris();
-        
-        lastMode = currentMode;
-    }
+    // 4. 模式切换或本局结束后立即重新开始
+    initializeSelectedMode();
 
     // 5. 渲染引擎状态机
     switch (currentMode) {

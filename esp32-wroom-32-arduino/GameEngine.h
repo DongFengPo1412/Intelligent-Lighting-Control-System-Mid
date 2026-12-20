@@ -42,8 +42,19 @@ static const int8_t shapes[7][4][4][2] PROGMEM = {
 // --- 3. 游戏通用工具 ---
 inline void drawGameScore(int s) {
     FastLED.clear();
-    drawDigit(s / 10, 4, 5, CRGB::White);
-    drawDigit(s % 10, 9, 5, CRGB::White);
+    // Keep the original two-digit layout. Four 3x5 glyphs fit with 1 px gaps.
+    if (s < 0) s = 0;
+    if (s > 9999) s = 9999;
+    if (s < 100) {
+        drawDigit(s / 10, 4, 5, CRGB::White);
+        drawDigit(s % 10, 9, 5, CRGB::White);
+        return;
+    }
+    int x = s < 1000 ? 2 : 0;
+    for (int divisor = s < 1000 ? 100 : 1000; divisor; divisor /= 10) {
+        drawDigit((s / divisor) % 10, x, 5, CRGB::White);
+        x += 4;
+    }
 }
 
 // --- 4. 贪吃蛇核心逻辑 ---
