@@ -1,4 +1,4 @@
-"""Replay the S3 TTS callbacks in arrival order using a host C++17 compiler."""
+"""Replay S3 TTS and Opus recovery with a host C++20 compiler."""
 import argparse
 from pathlib import Path
 import subprocess
@@ -192,6 +192,98 @@ void check_rates() {
 '''
 
 
+def encoder_fixture(audio):
+    """Run the microphone encoder branch with a deterministic clock and SDK faults."""
+    branch = audio.split('/* Encode the audio to send queue */', 1)[1]
+    branch = branch[branch.index('auto packet ='):branch.index('lock.lock();')]
+    return r'''
+namespace uplink {
+#define ESP_LOGE(...)
+#define AS_OPUS_ENC_CONFIG() 1
+using esp_opus_enc_config_t = int;
+enum { OPUS_FRAME_DURATION_MS = 60, kAudioTaskTypeEncodeToSendQueue, kAudioTaskTypeEncodeToTestingQueue };
+struct esp_audio_enc_in_frame_t { uint8_t* buffer; uint32_t len; };
+struct esp_audio_enc_out_frame_t { uint8_t* buffer; uint32_t len; int encoded_bytes; };
+struct AudioStreamPacket { int frame_duration, sample_rate, timestamp; std::vector<uint8_t> payload; };
+struct Task {
+    int timestamp = 1, type = kAudioTaskTypeEncodeToSendQueue;
+    std::vector<int16_t> pcm = std::vector<int16_t>(960);
+};
+struct Encoder {
+    std::mutex audio_queue_mutex_;
+    std::deque<std::unique_ptr<AudioStreamPacket>> audio_send_queue_, audio_testing_queue_;
+    struct { int encode_count = 0; } debug_statistics_;
+    struct { void (*on_send_queue_available)() = nullptr; } callbacks_;
+    void* opus_encoder_ = nullptr;
+    int encoder_frame_size_ = 0, encoder_outbuf_size_ = 0;
+    int encoder_sample_rate_ = 16000, encoder_duration_ms_ = 60;
+    int64_t encoder_retry_after_us_ = 0, now = 0;
+    int opens = 0, closes = 0, fault = 0, bytes = 10;
+    int64_t esp_timer_get_time() { return now; }
+    int esp_opus_enc_open(int*, uint32_t, void** h) {
+        ++opens;
+        if (fault == 1) return -1;
+        if (fault != 2) *h = this;
+        return fault == 3 ? -1 : 0;
+    }
+    void esp_opus_enc_close(void* h) { assert(h == this); ++closes; }
+    int esp_opus_enc_get_frame_size(void*, int* n, int* cap) {
+        if (fault == 4) return -1;
+        *n = fault == 5 ? 1919 : 1920;
+        *cap = fault == 6 ? 0 : fault == 7 ? 65536 : 512;
+        return fault == 8 ? -1 : 0;
+    }
+    int esp_opus_enc_process(void*, esp_audio_enc_in_frame_t* in, esp_audio_enc_out_frame_t* out) {
+        assert(in->len == 1920 && out->len == 512);
+        out->encoded_bytes = bytes;
+        return 0;
+    }
+    bool EnsureEncoder() ''' + block(audio, 'bool AudioService::EnsureEncoder()') + '''
+    void encode(Task* task) {
+        do { ''' + branch + ''' } while (false);
+    }
+};
+#undef ESP_LOGE
+#undef AS_OPUS_ENC_CONFIG
+void check_encoder() {
+    Task frame;
+    for (int failure = 0; failure <= 8; ++failure) {
+        Encoder e;
+        e.fault = failure;
+        assert(e.EnsureEncoder() == (failure == 0));
+        if (failure) {
+            assert(!e.opus_encoder_ && !e.encoder_frame_size_ && !e.encoder_outbuf_size_);
+            assert(e.closes == (failure >= 3));
+            e.fault = 0;
+            e.now = 499999;
+            e.encode(&frame);
+            assert(e.opens == 1 && e.audio_send_queue_.empty());
+        }
+        e.now = 500000;
+        for (int i = 0; i < 100; ++i) {
+            e.encode(&frame);
+            assert(e.audio_send_queue_.size() == 1 && e.audio_send_queue_.front()->payload.size() == 10);
+            e.audio_send_queue_.pop_front();
+        }
+        assert(e.opens == (failure ? 2 : 1) && e.debug_statistics_.encode_count == 100);
+        e.bytes = 513;
+        e.encode(&frame);
+        e.bytes = 0;
+        e.encode(&frame);
+        assert(e.audio_send_queue_.empty());
+    }
+    Encoder unavailable;
+    unavailable.fault = 4;
+    for (int i = 0; i < 100; ++i) {
+        unavailable.encode(&frame);
+        unavailable.now += 10000;
+    }
+    assert(unavailable.opens == 2 && unavailable.closes == 2 && unavailable.audio_send_queue_.empty());
+}
+}
+'''
+
+
 def fixture():
     main = Path(__file__).resolve().parents[1] / 'esp32-s3r16n8-idf/main'
     app = (main / 'application.cc').read_text(encoding='utf-8')
@@ -204,7 +296,7 @@ def fixture():
     listening = states.split('case kDeviceStateListening:')[1].split('break;')[0]
     listening = listening[listening.index('if (play_popup_on_listening_'):listening.index('#ifdef')]
     assert 'ResetDecoder' not in speaking
-    return playback_fixture() + rate_fixture(audio) + r'''
+    return playback_fixture() + rate_fixture(audio) + encoder_fixture(audio) + r'''
 #include <atomic>
 #include <cassert>
 #include <deque>
@@ -312,6 +404,7 @@ struct App {
 int main() {
     check_playback();
     check_rates();
+    uplink::check_encoder();
     App guarded;
     const Field wrong_type{false, "start"}, number{false, nullptr}, valid{true, "start"};
     const Field no_value{true, nullptr}, unknown{true, "unknown"};
@@ -406,9 +499,9 @@ if __name__ == '__main__':
         exe = root / 'tts.exe'
         src.write_text(fixture(), encoding='utf-8')
         if Path(args.cxx).stem.lower() == 'cl':
-            flags = ['/std:c++17', '/EHsc', '/utf-8', str(src), '/Fe:' + str(exe)]
+            flags = ['/std:c++20', '/EHsc', '/utf-8', str(src), '/Fe:' + str(exe)]
         else:
-            flags = ['-std=c++17', '-pthread', str(src), '-o', str(exe)]
+            flags = ['-std=c++20', '-pthread', str(src), '-o', str(exe)]
         subprocess.run([args.cxx, *flags], check=True, cwd=root)
         subprocess.run([exe], check=True, cwd=root, timeout=15)
-        print('PASS: invalid TTS state, coalesced and split TTS turns, final playback windows, stop/abort, decoder reset, sample-rate recovery and bounded packet admission')
+        print('PASS: invalid TTS state, coalesced and split TTS turns, final playback windows, stop/abort, decoder reset, sample-rate recovery, Opus encoder retry and bounded packet admission')

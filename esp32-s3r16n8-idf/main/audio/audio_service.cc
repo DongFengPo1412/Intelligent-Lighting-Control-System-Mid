@@ -93,21 +93,40 @@ AudioService::~AudioService() {
     // ================================================================================ */
 }
 
+// Called before the tasks start, then only from the codec task.
+bool AudioService::EnsureEncoder() {
+    if (opus_encoder_) return true;
+    const int64_t now = esp_timer_get_time();
+    if (now < encoder_retry_after_us_) return false;
+
+    esp_opus_enc_config_t cfg = AS_OPUS_ENC_CONFIG();
+    void* candidate = nullptr;
+    int frame_bytes = 0, capacity = 0;
+    auto status = esp_opus_enc_open(&cfg, sizeof(cfg), &candidate);
+    if (status == ESP_AUDIO_ERR_OK && candidate) {
+        status = esp_opus_enc_get_frame_size(candidate, &frame_bytes, &capacity);
+    }
+    const int samples = encoder_sample_rate_ * encoder_duration_ms_ / 1000;
+    if (status != ESP_AUDIO_ERR_OK || !candidate ||
+        frame_bytes != samples * static_cast<int>(sizeof(int16_t)) ||
+        capacity <= 0 || capacity > UINT16_MAX) {
+        if (candidate) esp_opus_enc_close(candidate);
+        encoder_retry_after_us_ = now + 500000;
+        ESP_LOGE(TAG, "Invalid Opus encoder: status=%d frame=%d buffer=%d", status, frame_bytes, capacity);
+        return false;
+    }
+    encoder_frame_size_ = samples;
+    encoder_outbuf_size_ = capacity;
+    opus_encoder_ = candidate;
+    return true;
+}
+
 void AudioService::Initialize(AudioCodec* codec) {
     codec_ = codec;
     codec_->Start();
 
     SetDecodeSampleRate(codec->output_sample_rate(), OPUS_FRAME_DURATION_MS);
-    esp_opus_enc_config_t opus_enc_cfg = AS_OPUS_ENC_CONFIG();
-    auto ret = esp_opus_enc_open(&opus_enc_cfg, sizeof(esp_opus_enc_config_t), &opus_encoder_);
-    if (opus_encoder_ == nullptr) {
-        ESP_LOGE(TAG, "Failed to create audio encoder, error code: %d", ret);
-    } else {
-        encoder_sample_rate_ = 16000;
-        encoder_duration_ms_ = OPUS_FRAME_DURATION_MS;
-        esp_opus_enc_get_frame_size(opus_encoder_, &encoder_frame_size_, &encoder_outbuf_size_);
-        encoder_frame_size_ = encoder_frame_size_ / sizeof(int16_t);
-    }
+    EnsureEncoder();
 
     if (codec->input_sample_rate() != 16000) {
         esp_ae_rate_cvt_cfg_t input_resampler_cfg = RATE_CVT_CFG(
@@ -568,7 +587,11 @@ void AudioService::OpusCodecTask() {
             packet->sample_rate = 16000;
             packet->timestamp = task->timestamp;
 
-            if (opus_encoder_ != nullptr && task->pcm.size() == encoder_frame_size_) {
+            if (!EnsureEncoder()) {
+                // Drop this frame without delaying playback or queuing stale PCM.
+                continue;
+            }
+            if (task->pcm.size() == static_cast<size_t>(encoder_frame_size_)) {
                 std::vector<uint8_t> buf(encoder_outbuf_size_);
                 esp_audio_enc_in_frame_t in = {
                     .buffer = (uint8_t *)(task->pcm.data()),
@@ -580,7 +603,8 @@ void AudioService::OpusCodecTask() {
                     .encoded_bytes = 0,
                 };
                 auto ret = esp_opus_enc_process(opus_encoder_, &in, &out);
-                if (ret == ESP_AUDIO_ERR_OK) {
+                if (ret == ESP_AUDIO_ERR_OK && out.encoded_bytes > 0 &&
+                    static_cast<size_t>(out.encoded_bytes) <= buf.size()) {
                     packet->payload.assign(buf.data(), buf.data() + out.encoded_bytes);
 
                     if (task->type == kAudioTaskTypeEncodeToSendQueue) {
@@ -600,7 +624,7 @@ void AudioService::OpusCodecTask() {
                     ESP_LOGE(TAG, "Failed to encode audio, error code: %d", ret);
                 }
             } else {
-                ESP_LOGE(TAG, "Failed to encode audio: encoder not configured or invalid frame size (got %u, expected %u)",
+                ESP_LOGE(TAG, "Invalid encoder frame size (got %u, expected %d)",
                          task->pcm.size(), encoder_frame_size_);
             }
             lock.lock();

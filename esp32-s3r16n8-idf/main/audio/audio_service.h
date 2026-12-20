@@ -153,6 +153,7 @@ private:
     std::unique_ptr<WakeWord> wake_word_;
     std::unique_ptr<AudioDebugger> audio_debugger_;
     void* opus_encoder_ = nullptr;
+    int64_t encoder_retry_after_us_ = 0;
     void* opus_decoder_ = nullptr;
     std::mutex decoder_mutex_;
     std::mutex input_resampler_mutex_;
@@ -204,6 +205,7 @@ private:
     void AudioInputTask();
     void AudioOutputTask();
     void OpusCodecTask();
+    bool EnsureEncoder();
     void PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t>&& pcm);
     bool SetDecodeSampleRate(int sample_rate, int frame_duration);
     bool PreparePlaybackPcm(std::vector<int16_t>& pcm);

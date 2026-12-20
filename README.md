@@ -61,7 +61,7 @@ Equations, band boundaries, game details, and protocol issues are in the [techni
 
 [Watch the course demonstration](https://www.bilibili.com/video/BV192GR6kEHy). These images and video illustrate the course prototype; they do not establish FFT latency, recognition accuracy, or performance of the current single-panel revision. Vision frames are included in the [technical notes](docs/technical-notes.en.md#vision).
 
-Verification includes 34 WebAssembly checks, [TTS sequencing and sample-rate recovery tests](tests/test_tts.py), a WROOM firmware build and compilation of six S3 source files.
+Verification includes 34 WebAssembly checks, [TTS sequencing, sample-rate recovery and Opus encoder retry tests](tests/test_tts.py), a WROOM firmware build and compilation of six S3 source files.
 
 ## Quick start
 
@@ -91,6 +91,8 @@ Connect S3 GPIO17 TX to WROOM GPIO16 RX with signal ground. Reverse UART is unus
 The S3 ignores TTS events with a missing, non-string or unknown `state` and preserves the current playback and listening state. The main task processes TTS start, audio packets and stop in queue order, resetting the decoder before accepting the first packet of a new turn. In automatic mode, voice processing pauses at TTS start, even for a short reply. It resumes after the last PCM packet and all complete 512-sample spectrum windows have been processed. An explicit interruption discards queued audio and invalidates pending decode results. Exiting music mode or resetting the decoder discards any partial window.
 
 If the Opus decoder or a required output resampler fails to initialize, the S3 drops that packet and retries on the next one. A failed conversion never sends PCM at the wrong rate to the playback queue.
+
+Before sending microphone audio, the S3 checks the Opus encoder handle, the 60 ms frame size and the output buffer capacity. If setup fails, it drops the current frame and retries on a new frame after at least 500 ms. It never replays discarded audio.
 
 34 WebAssembly checks cover the protocol parser, PCM windows, Snake boundaries and immediate restarts in both games. A silent window consumes only its own 512 samples. The next window can reach the FFT in the same packet, and a partial window carries over to the next packet. The score test compares all scores from 0 to 9,999 and both out-of-range neighbors against the digit font, pixel by pixel.
 
