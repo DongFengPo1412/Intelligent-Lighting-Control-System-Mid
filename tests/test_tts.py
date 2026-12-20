@@ -16,13 +16,100 @@ def block(text, marker):
     raise ValueError(marker)
 
 
+def playback_fixture():
+    """Probe the real drain predicate inside the final codec write and UART sends."""
+    root = Path(__file__).resolve().parents[1] / 'esp32-s3r16n8-idf/main/audio'
+    audio = (root / 'audio_service.cc').read_text(encoding='utf-8')
+    output = block(audio, 'void AudioService::AudioOutputTask()')
+    return r'''
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
+
+#define CONFIG_USE_SERVER_AEC 1
+struct Frame {
+    int16_t pcm[1440]{};
+    unsigned spectrum_epoch=1, decoder_epoch=0, timestamp=73;
+};
+struct Probe {
+    bool ready=false;
+    int notifications=0;
+    template<class Predicate>
+    void wait(std::unique_lock<std::mutex>&, Predicate predicate) { ready=predicate(); }
+    void notify_all() { ++notifications; }
+};
+struct Playback {
+    std::mutex audio_queue_mutex_, decoder_mutex_;
+    Probe audio_queue_cv_;
+    std::deque<int> audio_encode_queue_, audio_decode_queue_, audio_testing_queue_, timestamp_queue_;
+    std::deque<std::unique_ptr<Frame>> audio_playback_queue_;
+    bool decoding_=false, playing_=false, service_stopped_=false;
+    unsigned decoder_epoch_=0;
+    std::atomic<unsigned> spectrum_epoch_{1};
+    std::chrono::steady_clock::time_point last_output_time_;
+    struct { int playback_count=0; } debug_statistics_;
+    void* opus_decoder_=nullptr;
+    void* output_resampler_=nullptr;
+    void esp_opus_dec_reset(void*) {}
+    void esp_ae_rate_cvt_reset(void*) {}
+    void ResetDecoder() ''' + block(audio, 'void AudioService::ResetDecoder()') + '''
+    bool IsIdle() ''' + block(audio, 'bool AudioService::IsIdle()') + '''
+    void WaitForPlaybackQueueEmpty() ''' + block(audio, 'void AudioService::WaitForPlaybackQueueEmpty()') + '''
+    void check_busy() {
+        assert(!IsIdle());
+        WaitForPlaybackQueueEmpty();
+        assert(!audio_queue_cv_.ready);
+    }
+    int windows=0;
+    const int UART_NUM_1=1;
+    void dsps_wind_hann_f32(float*,int) {}
+    void dsps_fft2r_init_fc32(float*,int) {}
+    void uart_write_bytes(int,const char*,int) { check_busy(); ++windows; }
+    void play_last(bool interrupt) {
+        audio_playback_queue_.push_back(std::make_unique<Frame>());
+        std::unique_lock<std::mutex> lock(audio_queue_mutex_);
+        ''' + output[output.index('auto task ='):output.index('if (!codec_->output_enabled())')] + '''
+        check_busy();
+        if (interrupt) ResetDecoder();
+        int before=audio_queue_cv_.notifications;
+        ''' + output[output.index('if ((task->spectrum_epoch'):output.index('static float fft_buf[')] + '''
+            assert(false); // the test packet contains only silence
+        }}
+        ''' + output[output.index('last_output_time_ ='):output.rindex('audio_queue_cv_.notify_all();') + len('audio_queue_cv_.notify_all();')] + '''
+        assert(audio_queue_cv_.notifications > before);
+    }
+};
+void check_playback() {
+    for (bool interrupt : {false,true}) {
+        Playback player;
+        player.play_last(interrupt);
+        assert(player.windows == (interrupt ? 0 : 2));
+        assert(player.timestamp_queue_.size() == (interrupt ? 0 : 1));
+        assert(player.IsIdle());
+        player.WaitForPlaybackQueueEmpty();
+        assert(player.audio_queue_cv_.ready);
+        player.decoding_=true;
+        player.check_busy();
+        player.service_stopped_=true;
+        player.WaitForPlaybackQueueEmpty();
+        assert(player.audio_queue_cv_.ready);
+    }
+}
+'''
+
+
 def fixture():
     main = Path(__file__).resolve().parents[1] / 'esp32-s3r16n8-idf/main'
     app = (main / 'application.cc').read_text(encoding='utf-8')
     audio = (main / 'audio/audio_service.cc').read_text(encoding='utf-8')
     speaking = app.split('case kDeviceStateSpeaking:')[1].split('break;')[0]
     assert 'ResetDecoder' not in speaking
-    return r'''
+    return playback_fixture() + r'''
 #include <atomic>
 #include <cassert>
 #include <deque>
@@ -69,6 +156,7 @@ struct App {
     void send(int value) { incoming(std::make_unique<int>(value)); }
 };
 int main() {
+    check_playback();
     App app;
     auto& audio = app.audio_service_;
     auto& packets = audio.audio_decode_queue_;
@@ -111,5 +199,5 @@ if __name__ == '__main__':
         else:
             flags = ['-std=c++17', '-pthread', str(src), '-o', str(exe)]
         subprocess.run([args.cxx, *flags], check=True, cwd=root)
-        subprocess.run([exe], check=True, cwd=root)
-        print('PASS: TTS ordering, stop/abort, decoder reset and bounded packet admission')
+        subprocess.run([exe], check=True, cwd=root, timeout=15)
+        print('PASS: TTS ordering, final playback windows, stop/abort, decoder reset and bounded packet admission')

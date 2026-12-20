@@ -35,7 +35,7 @@ The actual tool is `self.device.set_light_mode`, with integer `mode` in 0–22. 
 
 WROOM mode 16 displays a yellow smile, but no automatic `16` transmission was found in the S3 wake path, so automatic matrix wake feedback is not established. The S3 tool maps arguments 15/16 to 15 and rejects 17/18; the receiver permits only 0–16 and 19–22. Commented A2DP/`play_online_music` code is not a working Bluetooth-speaker feature.
 
-The main task handles TTS start, network audio and stop in queue order, with up to 40 audio packets awaiting dispatch. Each turn resets the decoder and output resampler. A generation check prevents late decode results from the previous turn from entering the playback queue.
+The main task handles TTS start, network audio and stop in queue order, with up to 40 audio packets awaiting dispatch. Each turn resets the decoder and output resampler. A generation check prevents late decode results from the previous turn from entering the playback queue. The output task sets `playing_` as it removes a packet and clears it after PCM output and spectrum processing. Automatic listening resumes once both queues are empty and no packet is being decoded or played.
 
 On `tts stop`, non-manual sessions return to Listening; closing the audio channel returns to Idle. This client state flow is not permanent offline continuous recognition. Speech SDK, Opus, and MCP foundations are upstream work; project extensions mainly connect mode tools and playback analysis.
 

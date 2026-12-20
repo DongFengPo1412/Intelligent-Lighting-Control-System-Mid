@@ -195,6 +195,7 @@ private:
     std::atomic<uint32_t> spectrum_epoch_{0};
     uint32_t decoder_epoch_ = 0;  // Protected by audio_queue_mutex_.
     bool decoding_ = false;
+    bool playing_ = false;  // Protected by audio_queue_mutex_ through PCM and FFT output.
 
     esp_timer_handle_t audio_power_timer_ = nullptr;
     std::chrono::steady_clock::time_point last_input_time_;

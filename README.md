@@ -88,7 +88,7 @@ The 2026-10 revision sends beat plus sixteen bands in silence frames and validat
 
 Connect S3 GPIO17 TX to WROOM GPIO16 RX with signal ground. Reverse UART is unused: WROOM TX is -1 and S3 does not assign GPIO18 to RX. GPIO18 remains available to the lamp controller; remove the old WROOM-to-S3 reverse wire. Confirm the actual board wiring before operation.
 
-The main task processes TTS start, audio packets and stop in queue order, resetting the decoder before accepting the first packet of a new turn. Spectrum analysis consumes consecutive 512-sample windows and discards the partial window on music exit or decoder reset.
+The main task processes TTS start, audio packets and stop in queue order, resetting the decoder before accepting the first packet of a new turn. Before auto-listening resumes, the output task finishes the last PCM packet and processes all complete 512-sample spectrum windows. Exiting music mode or resetting the decoder discards any partial window.
 
 31 WebAssembly checks cover the protocol parser, PCM windows, Snake boundaries and immediate restarts in both games. A silent window consumes only its own 512 samples. The next window can reach the FFT in the same packet, and a partial window carries over to the next packet. The score test compares all scores from 0 to 9,999 and both out-of-range neighbors against the digit font, pixel by pixel.
 

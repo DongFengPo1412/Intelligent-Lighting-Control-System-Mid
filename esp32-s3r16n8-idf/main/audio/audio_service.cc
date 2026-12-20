@@ -344,6 +344,7 @@ void AudioService::AudioOutputTask() {
 
         auto task = std::move(audio_playback_queue_.front());
         audio_playback_queue_.pop_front();
+        playing_ = true;
         audio_queue_cv_.notify_all();
         lock.unlock();
 
@@ -487,13 +488,15 @@ if ((task->spectrum_epoch & 1u) && task->spectrum_epoch == spectrum_epoch_.load(
         last_output_time_ = std::chrono::steady_clock::now();
         debug_statistics_.playback_count++;
 
+        // Dequeuing a packet frees space, but the turn ends only after output.
+        lock.lock();
 #if CONFIG_USE_SERVER_AEC
-        /* Record the timestamp for server AEC */
-        if (task->timestamp > 0) {
-            lock.lock();
-            if (task->decoder_epoch == decoder_epoch_) timestamp_queue_.push_back(task->timestamp);
+        if (task->timestamp > 0 && task->decoder_epoch == decoder_epoch_) {
+            timestamp_queue_.push_back(task->timestamp);
         }
 #endif
+        playing_ = false;
+        audio_queue_cv_.notify_all();
     }
 
     ESP_LOGW(TAG, "Audio output task stopped");
@@ -838,13 +841,15 @@ void AudioService::PlaySound(const std::string_view& ogg) {
 
 bool AudioService::IsIdle() {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
-    return !decoding_ && audio_encode_queue_.empty() && audio_decode_queue_.empty() && audio_playback_queue_.empty() && audio_testing_queue_.empty();
+    return !decoding_ && !playing_ && audio_encode_queue_.empty() && audio_decode_queue_.empty() &&
+        audio_playback_queue_.empty() && audio_testing_queue_.empty();
 }
 
 void AudioService::WaitForPlaybackQueueEmpty() {
     std::unique_lock<std::mutex> lock(audio_queue_mutex_);
     audio_queue_cv_.wait(lock, [this]() { 
-        return service_stopped_ || (!decoding_ && audio_decode_queue_.empty() && audio_playback_queue_.empty());
+        return service_stopped_ ||
+            (!decoding_ && !playing_ && audio_decode_queue_.empty() && audio_playback_queue_.empty());
     });
 }
 
