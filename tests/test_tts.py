@@ -107,6 +107,8 @@ def fixture():
     main = Path(__file__).resolve().parents[1] / 'esp32-s3r16n8-idf/main'
     app = (main / 'application.cc').read_text(encoding='utf-8')
     audio = (main / 'audio/audio_service.cc').read_text(encoding='utf-8')
+    incoming = block(app, 'protocol_->OnIncomingJson(')
+    tts = incoming[incoming.index('auto type ='):incoming.index('else if (strcmp(type->valuestring, "stt")')]
     states = block(app, 'void Application::HandleStateChangedEvent()')
     speaking = states.split('case kDeviceStateSpeaking:')[1].split('break;')[0]
     speaking = speaking[speaking.index('if (listening_mode_'):]
@@ -122,6 +124,18 @@ def fixture():
 #include <mutex>
 #include <condition_variable>
 #include <cstdint>
+#include <cstring>
+#include <string>
+
+struct Field { bool string; const char* valuestring; };
+struct Message { const Field* type; const Field* state; };
+const Field* cJSON_GetObjectItem(const Message* root, const char* name) {
+    if (!strcmp(name, "type")) return root->type;
+    if (!strcmp(name, "state")) return root->state;
+    return nullptr;
+}
+bool cJSON_IsString(const Field* field) { return field && field->string; }
+struct Display { void SetChatMessage(const char*, const char*) {} };
 
 using AudioStreamPacket = int;
 enum { kDeviceStateIdle, kDeviceStateListening, kDeviceStateSpeaking,
@@ -191,14 +205,44 @@ struct App {
             default: break;
         }
     }
-    void start() ''' + block(app,'if (strcmp(state->valuestring, "start")') + '''
-    void stop() ''' + block(app,'if (strcmp(state->valuestring, "stop")') + '''
+    const Field tts{true, "tts"};
+    void message(const Field* type_field, const Field* status) {
+        const Message data{type_field, status};
+        const auto* root = &data;
+        Display screen;
+        auto* display = &screen;
+        ''' + tts + '''
+    }
+    void message(const Field* status) { message(&tts, status); }
+    void start() { const Field event{true, "start"}; message(&event); }
+    void stop() { const Field event{true, "stop"}; message(&event); }
     void incoming(std::unique_ptr<AudioStreamPacket> packet) ''' + block(app,'protocol_->OnIncomingAudio(') + '''
     void AbortSpeaking(int reason) ''' + block(app,'void Application::AbortSpeaking(') + '''
     void send(int value) { incoming(std::make_unique<int>(value)); }
 };
 int main() {
     check_playback();
+    App guarded;
+    const Field wrong_type{false, "start"}, number{false, nullptr}, valid{true, "start"};
+    const Field no_value{true, nullptr}, unknown{true, "unknown"};
+    for (int expected : {kDeviceStateListening, kDeviceStateSpeaking}) {
+        guarded.message(nullptr, &valid);
+        guarded.message(&number, &valid);
+        guarded.message(&wrong_type);
+        assert(guarded.fifo.empty());
+        guarded.message(nullptr);
+        guarded.message(&number);
+        guarded.message(&no_value);
+        guarded.message(&unknown);
+        assert(guarded.fifo.empty() && guarded.state == expected);
+        if (expected == kDeviceStateListening) guarded.start();
+        else guarded.stop();
+        guarded.drain();
+        guarded.dispatch();
+    }
+    assert(guarded.state == kDeviceStateListening && guarded.remote.starts == 1);
+    assert(guarded.audio_service_.resets == 1 && guarded.audio_service_.running);
+
     // A single event bit can represent both transitions for a short reply.
     for (bool split : {false, true}) {
         for (int mode : {kListeningModeAutoStop, kListeningModeManualStop, kListeningModeRealtime}) {
@@ -277,4 +321,4 @@ if __name__ == '__main__':
             flags = ['-std=c++17', '-pthread', str(src), '-o', str(exe)]
         subprocess.run([args.cxx, *flags], check=True, cwd=root)
         subprocess.run([exe], check=True, cwd=root, timeout=15)
-        print('PASS: coalesced and split TTS turns, final playback windows, stop/abort, decoder reset and bounded packet admission')
+        print('PASS: invalid TTS state, coalesced and split TTS turns, final playback windows, stop/abort, decoder reset and bounded packet admission')
