@@ -66,7 +66,7 @@ Verification includes 34 WebAssembly checks, a TTS sequencing test, a WROOM firm
 ## Quick start
 
 1. Identify whether the hardware matches the current single-panel serpentine mapping or historical tiled layout; verify power and UART wiring.
-2. WROOM needs Arduino ESP32, FastLED, and Blinker. Keep `Config.h` and create the ignored `Config.private.h` for credentials. **Do not overwrite the main configuration with the outdated `Config.example.h`.**
+2. WROOM uses Arduino ESP32, FastLED and Blinker. Keep `Config.h`, copy `Config.example.h` to `Config.private.h` and fill in the credentials locally.
 3. The S3 uses ESP-IDF; the current dependency manifest requires **>=5.5.2**. Select the actual board, audio pins, and assets before building; `set-target` alone does not configure the hardware.
 4. Jetson needs compatible OpenCV contrib, MediaPipe, NumPy, pyserial, a camera, and a display environment. Check serial communication before launching either the gesture or face program.
 
@@ -88,7 +88,7 @@ The firmware sends a beat flag and sixteen bands in silence frames and validates
 
 Connect S3 GPIO17 TX to WROOM GPIO16 RX with signal ground. Reverse UART is unused: WROOM TX is -1 and S3 does not assign GPIO18 to RX. GPIO18 remains available to the lamp controller; remove the old WROOM-to-S3 reverse wire. Confirm the actual board wiring before operation.
 
-The main task processes TTS start, audio packets and stop in queue order, resetting the decoder before accepting the first packet of a new turn. On normal completion, the output task finishes the last PCM packet and all complete 512-sample spectrum windows before auto-listening resumes. An explicit interruption discards queued audio and invalidates pending decode results. Exiting music mode or resetting the decoder discards any partial window.
+The main task processes TTS start, audio packets and stop in queue order, resetting the decoder before accepting the first packet of a new turn. In automatic mode, voice processing pauses at TTS start, even for a short reply. It resumes after the last PCM packet and all complete 512-sample spectrum windows have been processed. An explicit interruption discards queued audio and invalidates pending decode results. Exiting music mode or resetting the decoder discards any partial window.
 
 34 WebAssembly checks cover the protocol parser, PCM windows, Snake boundaries and immediate restarts in both games. A silent window consumes only its own 512 samples. The next window can reach the FFT in the same packet, and a partial window carries over to the next packet. The score test compares all scores from 0 to 9,999 and both out-of-range neighbors against the digit font, pixel by pixel.
 

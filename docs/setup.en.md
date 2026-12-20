@@ -69,7 +69,7 @@ Power devices according to their actual circuits and share the signal reference 
 
 Use the library versions and build command below. The default application partition is too small. Select `min_spiffs` on a compatible 4 MiB board.
 
-Keep [Config.h](../esp32-wroom-32-arduino/Config.h). Create a same-directory `Config.private.h`, excluded by `.gitignore`:
+Keep [Config.h](../esp32-wroom-32-arduino/Config.h). Copy [Config.example.h](../esp32-wroom-32-arduino/Config.example.h) to `Config.private.h` in the same directory. Git ignores the private file. Replace the placeholders with your credentials.
 
 ```cpp
 #pragma once
@@ -78,7 +78,7 @@ const char ssid[] = "YOUR_WIFI_SSID";
 const char pswd[] = "YOUR_WIFI_PASSWORD";
 ```
 
-Do not overwrite `Config.h`: the old `Config.example.h` lacks current mapping/power definitions. Open the [main sketch](../esp32-wroom-32-arduino/esp32-wroom-32-arduino.ino), confirm all sibling headers, then compile. First verify corners and alternating rows at low brightness, then game/spectrum orientation. Initial Wi-Fi attempts last up to 15 s; failure continues offline, with Blinker initialized if connection later succeeds.
+Open the [main sketch](../esp32-wroom-32-arduino/esp32-wroom-32-arduino.ino), confirm all sibling headers, then compile. First verify corners and alternating rows at low brightness, then game/spectrum orientation. Initial Wi-Fi attempts last up to 15 s; failure continues offline, with Blinker initialized if connection later succeeds.
 
 Configure Blinker buttons with exact keys `W`, `S`, `A`, `D`, `E`, `F`. No interface export or exact app version is archived; verify callbacks and serial logs rather than assuming a generic template matches.
 
@@ -146,7 +146,7 @@ Record board, firmware commit, panel revision, toolchain, inputs, logs, and obse
 
 | Symptom | What to inspect |
 | :--- | :--- |
-| Missing macros/build failure after copying configuration | Restore the correct `Config.h` content; use only credentials in the private file, not the old example replacement. |
+| Missing macros/build failure after copying configuration | Restore `Config.h` and keep only the credentials in `Config.private.h`. |
 | Tiled/reversed image | Distinguish historical four-panel and current single-panel layouts; check DIN and the wiring order against `MatrixLayout.h`. |
 | Frozen spectrum or failed music exit | After 500 ms without valid frames, check for decay every 30 ms. Send `0` with CR or LF to exit over UART. Blinker E/F are blocked in mode `15`. |
 | No faces or missing `cv2.face` | Supply local images and a contrib build; verify 100×100 grayscale crops and retraining. |

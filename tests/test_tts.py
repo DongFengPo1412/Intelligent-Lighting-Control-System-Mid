@@ -107,7 +107,11 @@ def fixture():
     main = Path(__file__).resolve().parents[1] / 'esp32-s3r16n8-idf/main'
     app = (main / 'application.cc').read_text(encoding='utf-8')
     audio = (main / 'audio/audio_service.cc').read_text(encoding='utf-8')
-    speaking = app.split('case kDeviceStateSpeaking:')[1].split('break;')[0]
+    states = block(app, 'void Application::HandleStateChangedEvent()')
+    speaking = states.split('case kDeviceStateSpeaking:')[1].split('break;')[0]
+    speaking = speaking[speaking.index('if (listening_mode_'):]
+    listening = states.split('case kDeviceStateListening:')[1].split('break;')[0]
+    listening = listening[listening.index('if (play_popup_on_listening_'):listening.index('#ifdef')]
     assert 'ResetDecoder' not in speaking
     return playback_fixture() + r'''
 #include <atomic>
@@ -121,7 +125,8 @@ def fixture():
 
 using AudioStreamPacket = int;
 enum { kDeviceStateIdle, kDeviceStateListening, kDeviceStateSpeaking,
-       kListeningModeManualStop, MAX_DECODE_PACKETS_IN_QUEUE=40 };
+       kListeningModeManualStop, kListeningModeAutoStop, kListeningModeRealtime,
+       MAX_DECODE_PACKETS_IN_QUEUE=40 };
 
 struct Audio {
     std::mutex audio_queue_mutex_, decoder_mutex_;
@@ -131,6 +136,20 @@ struct Audio {
     bool service_stopped_ = false, output_resampler_ = true;
     void* opus_decoder_ = this;
     int resets = 0, resampler_resets = 0;
+    bool running = true;
+    int waits = 0, stops = 0;
+    bool IsAudioProcessorRunning() const { return running; }
+    void EnableVoiceProcessing(bool enable) {
+        if (!enable) ++stops;
+        running = enable;
+    }
+    bool IsAfeWakeWord() const { return false; }
+    void EnableWakeWordDetection(bool) {}
+    void WaitForPlaybackQueueEmpty() {
+        assert(!running);
+        ++waits;
+        audio_decode_queue_.clear();
+    }
     struct { int decode_count=0; } debug_statistics_;
     void esp_opus_dec_reset(void*) { ++resets; }
     void esp_ae_rate_cvt_reset(bool) { ++resampler_resets; }
@@ -142,13 +161,15 @@ struct Audio {
 };
 #define ESP_LOGI(...)
 struct Protocol {
-    int aborts = 0;
+    int aborts = 0, starts = 0;
+    void SendStartListening(int) { ++starts; }
     void SendAbortSpeaking(int) { ++aborts; }
 };
 struct App {
     Protocol remote;
     Protocol *protocol_ = &remote;
-    int state = kDeviceStateListening, listening_mode_ = 0;
+    int state = kDeviceStateListening, listening_mode_ = kListeningModeAutoStop;
+    bool changed = false, play_popup_on_listening_ = false;
     Audio audio_service_;
     std::atomic<unsigned> scheduled_audio_{0};
     bool aborted_ = false;
@@ -156,7 +177,20 @@ struct App {
     void Schedule(std::function<void()> f) { fifo.push_back(std::move(f)); }
     void drain() { while(!fifo.empty()) { fifo.front()(); fifo.pop_front(); } }
     int GetDeviceState() { return state; }
-    bool SetDeviceState(int next) { state=next; return true; }
+    bool SetDeviceState(int next) {
+        changed |= (state != next);
+        state = next;
+        return true;
+    }
+    void dispatch() {
+        if (!changed) return;
+        changed = false;
+        switch (state) {
+            case kDeviceStateSpeaking: ''' + speaking + ''' break;
+            case kDeviceStateListening: ''' + listening + ''' break;
+            default: break;
+        }
+    }
     void start() ''' + block(app,'if (strcmp(state->valuestring, "start")') + '''
     void stop() ''' + block(app,'if (strcmp(state->valuestring, "stop")') + '''
     void incoming(std::unique_ptr<AudioStreamPacket> packet) ''' + block(app,'protocol_->OnIncomingAudio(') + '''
@@ -165,6 +199,32 @@ struct App {
 };
 int main() {
     check_playback();
+    // A single event bit can represent both transitions for a short reply.
+    for (bool split : {false, true}) {
+        for (int mode : {kListeningModeAutoStop, kListeningModeManualStop, kListeningModeRealtime}) {
+            App turn;
+            auto& output = turn.audio_service_;
+            turn.listening_mode_ = mode;
+            turn.start(); turn.send(1);
+            if (split) { turn.drain(); turn.dispatch(); }
+            turn.stop(); turn.stop(); turn.drain();
+            assert(output.audio_decode_queue_.size() == 1);
+            assert(output.running == (mode == kListeningModeRealtime));
+            turn.dispatch();
+            assert(turn.state == (mode == kListeningModeManualStop ? kDeviceStateIdle : kDeviceStateListening));
+            assert(output.stops == (mode != kListeningModeRealtime));
+            assert(output.waits == (mode == kListeningModeAutoStop));
+            assert(turn.remote.starts == output.waits);
+            assert(output.running == (mode != kListeningModeManualStop));
+        }
+    }
+    App cut;
+    cut.start(); cut.send(1); cut.drain();
+    cut.AbortSpeaking(1); cut.send(2); cut.stop(); cut.drain();
+    assert(cut.audio_service_.audio_decode_queue_.empty());
+    cut.dispatch();
+    assert(cut.remote.aborts == 1 && cut.remote.starts == 1);
+
     App app;
     auto& audio = app.audio_service_;
     auto& packets = audio.audio_decode_queue_;
@@ -217,4 +277,4 @@ if __name__ == '__main__':
             flags = ['-std=c++17', '-pthread', str(src), '-o', str(exe)]
         subprocess.run([args.cxx, *flags], check=True, cwd=root)
         subprocess.run([exe], check=True, cwd=root, timeout=15)
-        print('PASS: TTS ordering, final playback windows, stop/abort, decoder reset and bounded packet admission')
+        print('PASS: coalesced and split TTS turns, final playback windows, stop/abort, decoder reset and bounded packet admission')

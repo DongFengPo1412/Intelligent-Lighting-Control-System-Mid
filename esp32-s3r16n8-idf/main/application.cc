@@ -536,6 +536,11 @@ void Application::InitializeProtocol() {
             if (strcmp(state->valuestring, "start") == 0) {
                 Schedule([this]() {
                     if (SetDeviceState(kDeviceStateSpeaking)) {
+                        // A short reply can reach Listening again before the state event runs.
+                        // Pause here so automatic listening still drains playback and restarts once.
+                        if (listening_mode_ != kListeningModeRealtime && audio_service_.IsAudioProcessorRunning()) {
+                            audio_service_.EnableVoiceProcessing(false);
+                        }
                         // Finish the reset before the first queued packet is handled.
                         audio_service_.ResetDecoder();
                         aborted_ = false;
@@ -922,7 +927,6 @@ void Application::HandleStateChangedEvent() {
             display->SetStatus(Lang::Strings::SPEAKING);
 
             if (listening_mode_ != kListeningModeRealtime) {
-                audio_service_.EnableVoiceProcessing(false);
                 // Only AFE wake word can be detected in speaking mode
                 audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
             }

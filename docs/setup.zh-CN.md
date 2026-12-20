@@ -69,7 +69,7 @@
 
 库版本及编译命令见下文。默认应用分区容量不足，兼容的 4 MiB 开发板可选择 `min_spiffs`。
 
-保留 [Config.h](../esp32-wroom-32-arduino/Config.h)，在同目录创建被 `.gitignore` 排除的 `Config.private.h`：
+保留 [Config.h](../esp32-wroom-32-arduino/Config.h)，将 [Config.example.h](../esp32-wroom-32-arduino/Config.example.h) 复制为同目录下的 `Config.private.h`。Git 会忽略该私有文件，凭证只填写在此文件中。
 
 ```cpp
 #pragma once
@@ -78,7 +78,7 @@ const char ssid[] = "YOUR_WIFI_SSID";
 const char pswd[] = "YOUR_WIFI_PASSWORD";
 ```
 
-不要覆盖 `Config.h`；旧 `Config.example.h` 缺少当前映射和功率宏。打开 [主 `.ino`](../esp32-wroom-32-arduino/esp32-wroom-32-arduino.ino)，确认同目录头文件完整后编译。先低亮度验证四角和奇偶行，再确认游戏及频谱方向。初始联网尝试最多15 s，失败会继续离线执行，后来连接成功时再初始化 Blinker。
+打开 [主 `.ino`](../esp32-wroom-32-arduino/esp32-wroom-32-arduino.ino)，确认同目录头文件完整后编译。先低亮度验证四角和奇偶行，再确认游戏及频谱方向。初始联网尝试最多15 s，失败会继续离线执行，后来连接成功时再初始化 Blinker。
 
 在 Blinker 中配置键名精确为 `W`、`S`、`A`、`D`、`E`、`F` 的按钮。界面导出和具体App版本未归档；以回调触发和串口日志验证，不假定任意模板都匹配。
 
@@ -146,7 +146,7 @@ python3 run_gesture2.py
 
 | 现象 | 检查依据 |
 | :--- | :--- |
-| 覆盖配置后缺宏／无法编译 | 恢复正确的`Config.h`内容，在私有文件只写凭证；不要套用旧example。 |
+| 覆盖配置后缺宏／无法编译 | 恢复 `Config.h`，在 `Config.private.h` 中仅填写凭证。 |
 | 灯图分块／方向错 | 区分历史四块和当前单块；对照 `MatrixLayout.h` 核对 DIN 位置和走线顺序。 |
 | 频谱停滞或音乐无法退出 | 有效帧中断超过 500 ms 后，检查频谱是否每 30 ms 衰减一次。串口发送以 CR 或 LF 结尾的 `0` 可退出。模式 `15` 下 Blinker 的 E/F 键仍受限。 |
 | 人脸提示无数据／缺`cv2.face` | 提供本地样本并用contrib构建；核对100×100灰度裁剪及训练操作。 |

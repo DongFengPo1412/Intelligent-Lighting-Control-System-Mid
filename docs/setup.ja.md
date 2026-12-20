@@ -69,7 +69,7 @@ WebAssembly のテスト 34 件、TTS の処理順序の回帰テスト、WROOM 
 
 ライブラリのバージョンとビルドコマンドは下記を参照してください。既定のアプリ領域では容量が不足するため、対応する 4 MiB のボードで `min_spiffs` を選択します。
 
-[Config.h](../esp32-wroom-32-arduino/Config.h)を保持し、同じ場所に`.gitignore`で除外される`Config.private.h`を作ります：
+[Config.h](../esp32-wroom-32-arduino/Config.h) はそのままにし、[Config.example.h](../esp32-wroom-32-arduino/Config.example.h) を同じディレクトリの `Config.private.h` にコピーします。Git の追跡対象外となるこのファイルに認証情報を設定します。
 
 ```cpp
 #pragma once
@@ -78,7 +78,7 @@ const char ssid[] = "YOUR_WIFI_SSID";
 const char pswd[] = "YOUR_WIFI_PASSWORD";
 ```
 
-古い`Config.example.h`には現行変換・電力定義がないため、`Config.h`を上書きしません。[主スケッチ](../esp32-wroom-32-arduino/esp32-wroom-32-arduino.ino)と同じ場所のヘッダを確認してビルドします。まず低輝度で四隅と偶奇行を確認し、次にゲーム・スペクトルの向きを見ます。起動時のWi-Fi試行は最大15 sで、失敗時もオフライン処理を続け、後から接続した時点でBlinkerを初期化します。
+[主スケッチ](../esp32-wroom-32-arduino/esp32-wroom-32-arduino.ino)と同じ場所のヘッダを確認してビルドします。まず低輝度で四隅と偶奇行を確認し、次にゲーム・スペクトルの向きを見ます。起動時のWi-Fi試行は最大15 sで、失敗時もオフライン処理を続け、後から接続した時点でBlinkerを初期化します。
 
 Blinkerのキー名を`W`、`S`、`A`、`D`、`E`、`F`と一致させます。画面のエクスポートや正確なアプリ版は未保存なので、コールバックとログで照合します。
 
@@ -146,7 +146,7 @@ python3 run_gesture2.py
 
 | 現象 | 確認箇所 |
 | :--- | :--- |
-| 設定コピー後のマクロ不足 | 正しい`Config.h`を保ち、私有ファイルに認証だけを記載。旧exampleで置換しません。 |
+| 設定コピー後のマクロ不足 | `Config.h` を元に戻し、`Config.private.h` には認証情報だけを記載します。 |
 | 表示が分割・反転 | 過去の4枚と現行1枚を区別し、DINの位置と配線順を `MatrixLayout.h` と照合します。 |
 | スペクトルの停止・音楽モードの終了失敗 | 有効フレームが500 ms以上途絶えたら、30 msごとの減衰を確認します。UARTで `0` に CR または LF を付けて送ると終了します。モード `15` ではBlinkerのE/Fは無効です。 |
 | 顔データなし・`cv2.face`なし | ローカル画像とcontrib、100×100灰度、再学習操作。 |
