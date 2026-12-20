@@ -103,6 +103,95 @@ void check_playback() {
 '''
 
 
+def rate_fixture(audio):
+    """Exercise the S3 rate switch and PCM handoff with fallible codec handles."""
+    return r'''
+#include <vector>
+#define ESP_LOGE(...)
+#define ESP_LOGI(...)
+#define OPUS_DEC_CFG(rate, duration) (rate)
+#define RATE_CVT_CFG(src, dst, channels) (src)
+using esp_opus_dec_cfg_t = int;
+using esp_ae_rate_cvt_cfg_t = int;
+enum { ESP_AUDIO_ERR_OK = 0, ESP_AE_ERR_OK = 0 };
+struct Rates {
+    int output_rate = 16000;
+    int output_sample_rate() const { return output_rate; }
+    Rates* codec_ = this;
+    int decoder_sample_rate_ = 0, decoder_duration_ms_ = 0, decoder_frame_size_ = 0;
+    void *opus_decoder_ = nullptr, *output_resampler_ = nullptr;
+    int opens = 0, conversions = 0;
+    bool fail_decoder = false, fail_resampler = false, fail_size = false, fail_process = false;
+    int esp_opus_dec_open(int*, size_t, void** out) {
+        ++opens;
+        *out = fail_decoder ? nullptr : &opens;
+        return fail_decoder;
+    }
+    int esp_ae_rate_cvt_open(int*, void** out) {
+        ++conversions;
+        *out = fail_resampler ? nullptr : &conversions;
+        return fail_resampler;
+    }
+    void esp_opus_dec_close(void* p) { assert(p == &opens); }
+    void esp_ae_rate_cvt_close(void* p) { assert(p == &conversions); }
+    int esp_ae_rate_cvt_get_max_out_sample_num(void*, uint32_t n, uint32_t* out) {
+        *out = n * output_rate / decoder_sample_rate_;
+        return fail_size;
+    }
+    int esp_ae_rate_cvt_process(void*, void*, uint32_t n, void* data, uint32_t* out) {
+        *out = n * output_rate / decoder_sample_rate_;
+        static_cast<int16_t*>(data)[0] = 42;
+        return fail_process;
+    }
+    bool SetDecodeSampleRate(int sample_rate, int frame_duration) ''' + block(audio, 'bool AudioService::SetDecodeSampleRate(') + '''
+    bool PreparePlaybackPcm(std::vector<int16_t>& pcm) ''' + block(audio, 'bool AudioService::PreparePlaybackPcm(') + '''
+};
+#undef ESP_LOGI
+#undef ESP_LOGE
+#undef OPUS_DEC_CFG
+#undef RATE_CVT_CFG
+
+void check_rates() {
+    Rates r;
+    assert(r.SetDecodeSampleRate(16000, 60));
+    r.fail_decoder = true;
+    assert(!r.SetDecodeSampleRate(24000, 60) && !r.opus_decoder_);
+    r.fail_decoder = false;
+    for (int i = 0; i < 100; ++i) assert(r.SetDecodeSampleRate(16000, 60));
+    assert(r.opus_decoder_ && r.opens == 3 && r.decoder_frame_size_ == 960);
+
+    r.fail_resampler = true;
+    assert(!r.SetDecodeSampleRate(24000, 60) && !r.output_resampler_);
+    r.fail_resampler = false;
+    for (int i = 0; i < 100; ++i) assert(r.SetDecodeSampleRate(24000, 60));
+    assert(r.output_resampler_ && r.conversions == 2 && r.decoder_frame_size_ == 1440);
+    std::vector<int16_t> pcm(1440, 1);
+    r.fail_size = true;
+    assert(!r.PreparePlaybackPcm(pcm));
+    r.fail_size = false;
+    r.fail_process = true;
+    assert(!r.PreparePlaybackPcm(pcm));
+    r.fail_process = false;
+    assert(r.PreparePlaybackPcm(pcm) && pcm.size() == 960 && pcm[0] == 42);
+    assert(r.SetDecodeSampleRate(16000, 20) && !r.output_resampler_);
+    assert(r.decoder_frame_size_ == 320);
+    pcm.assign(320, 1);
+    assert(r.PreparePlaybackPcm(pcm) && pcm.size() == 320 && pcm[0] == 1);
+
+    // Bread Compact Wi-Fi plays 16 kHz speech at 24 kHz.
+    Rates board;
+    board.output_rate = 24000;
+    assert(board.SetDecodeSampleRate(24000, 60));
+    board.fail_resampler = true;
+    assert(!board.SetDecodeSampleRate(16000, 60));
+    board.fail_resampler = false;
+    assert(board.SetDecodeSampleRate(16000, 60));
+    pcm.assign(960, 1);
+    assert(board.PreparePlaybackPcm(pcm) && pcm.size() == 1440 && pcm[0] == 42);
+}
+'''
+
+
 def fixture():
     main = Path(__file__).resolve().parents[1] / 'esp32-s3r16n8-idf/main'
     app = (main / 'application.cc').read_text(encoding='utf-8')
@@ -115,7 +204,7 @@ def fixture():
     listening = states.split('case kDeviceStateListening:')[1].split('break;')[0]
     listening = listening[listening.index('if (play_popup_on_listening_'):listening.index('#ifdef')]
     assert 'ResetDecoder' not in speaking
-    return playback_fixture() + r'''
+    return playback_fixture() + rate_fixture(audio) + r'''
 #include <atomic>
 #include <cassert>
 #include <deque>
@@ -222,6 +311,7 @@ struct App {
 };
 int main() {
     check_playback();
+    check_rates();
     App guarded;
     const Field wrong_type{false, "start"}, number{false, nullptr}, valid{true, "start"};
     const Field no_value{true, nullptr}, unknown{true, "unknown"};
@@ -321,4 +411,4 @@ if __name__ == '__main__':
             flags = ['-std=c++17', '-pthread', str(src), '-o', str(exe)]
         subprocess.run([args.cxx, *flags], check=True, cwd=root)
         subprocess.run([exe], check=True, cwd=root, timeout=15)
-        print('PASS: invalid TTS state, coalesced and split TTS turns, final playback windows, stop/abort, decoder reset and bounded packet admission')
+        print('PASS: invalid TTS state, coalesced and split TTS turns, final playback windows, stop/abort, decoder reset, sample-rate recovery and bounded packet admission')
