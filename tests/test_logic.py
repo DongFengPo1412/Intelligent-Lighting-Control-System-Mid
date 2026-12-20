@@ -15,6 +15,53 @@ def function(source,name):
     return source[m.start():end]
 
 
+def spectrum_fixture(audio):
+    # Exercise the actual buffering and RMS branch up to the DSP boundary.
+    # Use a bounded test queue in place of std::vector on freestanding Wasm.
+    start=audio.index('fft_accum.insert(')
+    dsp=audio.index('static float fft_buf[',start)
+    consume=audio.index('fft_accum.erase(',dsp)
+    return r'''
+namespace Spectrum {
+struct Samples {
+    int16_t data[2048];
+    int count;
+    int size() const { return count; }
+    int16_t* begin() { return data; }
+    int16_t* end() { return data+count; }
+    int16_t operator[](int i) const { return data[i]; }
+    void insert(int16_t*,int16_t* first,int16_t* last) {
+        while(first!=last)data[count++]=*first++;
+    }
+    void erase(int16_t* first,int16_t* last) {
+        int n=last-first;
+        while(last!=end())*first++=*last++;
+        count-=n;
+    }
+    void clear(){count=0;}
+};
+struct Task { Samples pcm; } input;
+Samples fft_accum;
+int events;
+const int UART_NUM_1=1;
+float sqrtf(float x) {return __builtin_sqrtf(x);}
+void uart_write_bytes(int,const char*,int) {events=10*events+1;}
+void feed(int length,int start,int stop) {
+    Task* task=&input;
+    task->pcm.count=length;
+    for(int i=0;i<length;++i)task->pcm.data[i]=(i>=start&&i<stop)?2048:0;
+    const int FFT_SIZE=512,SEND_EVERY=1;
+    int frame_skip_counter=0;
+    float prev_low_energy=0,peak_tracker=0.01f;
+    '''+audio[start:dsp]+'''
+        events=10*events+2; // reached the FFT
+        '''+audio[consume:audio.index(';',consume)+1]+'''
+    }
+}
+}
+'''
+
+
 def run(a,out):
     root=Path(__file__).parents[1];board=root/'esp32-wroom-32-arduino'
     game=(board/'GameEngine.h').read_text(encoding='utf-8')
@@ -49,6 +96,7 @@ void printModeName(int){}
     core+=game[game.index('const int BOARD_LEFT'):game.index('inline void drawGameScore')]
     core+='\n'.join(function(game,n) for n in ('drawGameScore','requestSnakeDirection','placeSnakeFood','initSnake','runSnake','checkTetCol','spawnTetrisPiece','initTetris'))
     core+=function(sketch,'initializeSelectedMode')
+    core+=spectrum_fixture(audio)
     tests=r'''
 extern "C" int run_tests(){
     using namespace LightingProtocol;int beat=-1,b[16],mode=-1;
@@ -96,6 +144,18 @@ extern "C" int run_tests(){
         }
         for(int y=0;y<16;y++)if(pixelError||rowBits[y]!=expected[y])return 20;
     }
+    // Event 1 = silent frame. Event 2 = a window reached the FFT.
+    using namespace Spectrum;
+    feed(1024,512,1024);
+    if(events!=12 || fft_accum.size()!=0)return 21;
+    events=0;feed(1024,0,512);
+    if(events!=21 || fft_accum.size()!=0)return 22;
+    events=0;feed(768,512,768);
+    if(events!=1 || fft_accum.size()!=256)return 23;
+    feed(256,0,256);
+    if(events!=12 || fft_accum.size()!=0)return 24;
+    events=0;feed(1536,512,1024);
+    if(events!=121 || fft_accum.size()!=0)return 25;
     return 0;
 }
 '''
@@ -103,7 +163,7 @@ extern "C" int run_tests(){
     out.mkdir(parents=True,exist_ok=True);cpp=out/'logic.cpp';wasm=out/'logic.wasm'
     cpp.write_text(pre+core+tests,encoding='utf-8');env=os.environ.copy();env['TMP']=env['TEMP']=str(out.resolve())
     subprocess.run([a.clang,'--target=wasm32','-std=c++11','-fno-builtin','-nostdlib','-nostdinc++','--sysroot='+a.sysroot,'-I',str(board),'-Wl,--no-entry','-Wl,--export=run_tests',str(cpp),'-o',str(wasm)],check=True,env=env)
-    js='WebAssembly.instantiate(require("fs").readFileSync(process.argv[1])).then(x=>{let n=x.instance.exports.run_tests();console.log({cases:20,failedCase:n});process.exitCode=n;})'
+    js='WebAssembly.instantiate(require("fs").readFileSync(process.argv[1])).then(x=>{let n=x.instance.exports.run_tests();console.log({cases:25,failedCase:n});process.exitCode=n;})'
     subprocess.run([a.node,'-e',js,str(wasm)],check=True)
 
 

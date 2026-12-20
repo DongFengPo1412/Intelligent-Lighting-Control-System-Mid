@@ -4,7 +4,7 @@
 
 [工程结构](#structure) · [硬件](#hardware) · [WROOM](#wroom) · [S3](#s3) · [Jetson](#jetson) · [操作检查](#operation) · [排查](#troubleshooting)
 
-核查范围包括 20 组协议和游戏离线测试、WROOM 固件构建以及 S3 源码和配置。
+核查范围包括 25 组协议、PCM 缓冲和游戏离线测试、WROOM 固件构建以及 S3 源码和配置。
 
 <a id="structure"></a>
 

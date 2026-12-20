@@ -52,7 +52,7 @@ u[n]=s[n]/32768,\quad w[n]=\tfrac12\left(1-\cos\frac{2\pi n}{N-1}\right),\quad
 X[k]=\sum_{n=0}^{N-1}u[n]w[n]e^{-j2\pi kn/N}
 ```
 
-RMS is computed on **unwindowed** u[n]; RMS<0.005 enters the silence branch. Accumulation beyond 1536 samples retains only the latest 1024, while normal processing consumes 512 at a time. Windows do not overlap, and not every sample is guaranteed analysis. At 24 kHz, the theoretical window duration is 21.33 ms and bin spacing is 46.875 Hz; neither is measured compute latency or a guaranteed packet rate.
+RMS is computed on **unwindowed** u[n]; Below 0.005 RMS the sender emits a zero frame, resets the peak and beat history, and removes only the current 512 samples. It continues through any remaining full windows and keeps a partial tail. Accumulation beyond 1536 samples retains only the latest 1024, while normal processing consumes 512 at a time. Windows do not overlap, and not every sample is guaranteed analysis. At 24 kHz, the theoretical window duration is 21.33 ms and bin spacing is 46.875 Hz; neither is measured compute latency or a guaranteed packet rate.
 
 ### Bands, amplitude, and beat rule
 
@@ -161,7 +161,7 @@ With one-digit beat and bands 0–15, valid spectrum text occupies roughly 36–
 
 ## Validation scope, known issues, and further work
 
-Verification covers 20 offline protocol and game checks, a WROOM build and a review of the S3 source and configuration.
+Verification covers 25 offline protocol, PCM buffering and game checks, a WROOM build and a review of the S3 source and configuration.
 
 | Area | Current implementation or limit | Validation boundary |
 | :--- | :--- | :--- |
@@ -179,6 +179,6 @@ Course slides list Liu, Zhang, and Yang with broad roles; Bluetooth, enclosure, 
 
 The 2026-10 revision sends beat plus sixteen bands in silence frames and validates spectrum field count/ranges before updating. After 500 ms without a valid frame, decay continues every 30 ms; zero input no longer forces a lit bottom row. Serial reception uses a fixed 96-byte buffer, drops oversized frames through the delimiter, permits modes 0–16 and 19–22, and requires CR/LF from every sender. Explicit valid mode commands, including 0, can exit music immediately instead of being discarded by the old guard.
 
-20 WebAssembly checks cover the protocol parser, silence and malformed frames, Snake boundaries, and immediate restarts in both games. The score test compares the 16×16 output against the digit font for every score from 0 to 9,999 and both out-of-range neighbors.
+25 WebAssembly checks cover the protocol parser, PCM windows, Snake boundaries and immediate restarts in both games. A silent window consumes only its own 512 samples. The next window can reach the FFT in the same packet, and a partial window carries over to the next packet. The score test compares all scores from 0 to 9,999 and both out-of-range neighbors against the digit font, pixel by pixel.
 
 With placeholder credentials, Arduino ESP32 3.3.8, FastLED 3.9.15, Blinker 0.3.10230510 and ArduinoJson 7.4.3, the WROOM build uses 1,348,209 bytes of program storage and 60,588 bytes of static RAM. This build uses 4 MiB Flash and `min_spiffs` (1,966,080 bytes for the application). Check the board capacity and partition scheme before uploading.

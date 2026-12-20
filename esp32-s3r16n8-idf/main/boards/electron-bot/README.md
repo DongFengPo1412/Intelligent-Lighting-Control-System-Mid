@@ -1,5 +1,5 @@
 <p align="center">
-  <img width="80%" align="center" src="../../../docs/V1/electron-bot.png"alt="logo">
+  <img width="80%" align="center" src="../../../docs/v1/electron-bot.png" alt="logo">
 </p>
   <h1 align="center">
   electronBot
@@ -8,7 +8,7 @@
 ## 简介
 
 electronBot是稚晖君开源的一个桌面级小机器工具人，外观设计的灵感来源是WALL-E里面的EVE~机器人具备USB通信显示画面功能，具备6个自由度（手部roll、pitch，颈部，腰部各一个），使用自己修改的特制舵机支持关节角度回传。
-- <a href="www.electronBot.tech" target="_blank" title="electronBot官网">electronBot官网</a>
+- <a href="https://electronbot.tech/" target="_blank" title="electronBot官网">electronBot官网</a>
 
 ## 硬件
 - <a href="https://oshwhub.com/txp666/electronbot-ai" target="_blank" title="立创开源">立创开源</a>

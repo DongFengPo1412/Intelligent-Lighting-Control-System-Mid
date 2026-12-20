@@ -381,9 +381,9 @@ if (!task->pcm.empty() && is_music_mode_) {
         fft_accum.erase(fft_accum.begin(), fft_accum.end() - FFT_SIZE * 2);
     }
 
-    // 🌟🌟🌟【核心修复：通过 while 循环连续消耗样本以实现 100% 数据覆盖】🌟🌟🌟
+    // Process each retained 512-sample window and carry any tail to the next packet.
     while ((int)fft_accum.size() >= FFT_SIZE) {
-        // 先算RMS，静音直接归零并清空缓冲
+        // Silence resets the display and beat tracker for this window only.
         float sum_sq = 0.0f;
         for (int i = 0; i < FFT_SIZE; i++) {
             float s = (float)fft_accum[i] / 32768.0f;
@@ -394,10 +394,10 @@ if (!task->pcm.empty() && is_music_mode_) {
         if (rms < 0.005f) {
             static const char kSilenceFrame[] = "f,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0\n";
             uart_write_bytes(UART_NUM_1, kSilenceFrame, sizeof(kSilenceFrame) - 1);
-            fft_accum.clear();
+            fft_accum.erase(fft_accum.begin(), fft_accum.begin() + FFT_SIZE);
             prev_low_energy = 0.0f;
             peak_tracker = 0.01f;
-            break;
+            continue;
         }
 
         // 限速控制
