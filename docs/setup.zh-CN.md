@@ -38,6 +38,7 @@
 │   ├── face_system_cn.py
 │   ├── face_system.py
 │   ├── face_pyserial.py
+│   ├── vision_io.py
 │   └── faces/
 └── docs/
     ├── images/
@@ -125,7 +126,7 @@ cd jetson-nano-py36
 python3 run_gesture2.py
 ```
 
-上例预期请求红色，不代表已收到硬件ACK；以WROOM日志和灯板观察确认。停止手势程序后再运行 `python3 face_system_cn.py`。两者使用图形窗口，手势按Esc退出，人脸按S录入、T重训、Q退出。人脸样本目录名必须为`ylk`／`zzc`才能触发1／2，其他登记名只用于识别。按S后需要在终端输入名字；每次保存后按T才更新当前模型。人脸图保持本地，不提交。
+上例预期请求红色，不代表已收到硬件ACK；以WROOM日志和灯板观察确认。停止手势程序后再运行 `python3 face_system_cn.py`。两者使用图形窗口，手势按Esc退出，人脸按S录入、T重训、Q退出。人脸样本目录名必须为`ylk`／`zzc`才能触发1／2，其他登记名只用于识别。保留脚本同目录的 `vision_io.py`。画面仅有一张人脸时按 S，再在终端输入名字。确认保存成功后按 T 更新模型。空目录与不可读图片不会生成标签。人脸图保持本地，不提交。
 
 <a id="operation"></a>
 

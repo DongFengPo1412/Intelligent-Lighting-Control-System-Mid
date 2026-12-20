@@ -38,6 +38,7 @@ WebAssembly のテスト 34 件、TTS の処理順序の回帰テスト、WROOM 
 │   ├── face_system_cn.py
 │   ├── face_system.py
 │   ├── face_pyserial.py
+│   ├── vision_io.py
 │   └── faces/
 └── docs/
     ├── images/
@@ -125,7 +126,7 @@ cd jetson-nano-py36
 python3 run_gesture2.py
 ```
 
-上記は赤の要求であってACKではありません。WROOMログとパネルを観察します。手のプログラム終了後に`python3 face_system_cn.py`を実行します。GUIを使い、手はEsc、顔はS登録・T再学習・Q終了です。`ylk`／`zzc`だけが1／2を送り、他の登録名は認識のみです。Sの後は端末で名前を入力し、保存後Tでモデルへ反映します。顔画像はローカルに保持します。
+上記は赤の要求であってACKではありません。WROOMログとパネルを観察します。手のプログラム終了後に`python3 face_system_cn.py`を実行します。GUIを使い、手はEsc、顔はS登録・T再学習・Q終了です。`ylk`／`zzc`だけが1／2を送り、他の登録名は認識のみです。各スクリプトと同じ場所に `vision_io.py` を置きます。画面に 1 人だけ映った状態で S を押し、端末で名前を入力します。保存の成功を確認したら T で再学習します。空のディレクトリや読み取れない画像にはラベルを割り当てません。顔画像はローカルに保持します。
 
 <a id="operation"></a>
 

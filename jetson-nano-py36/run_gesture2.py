@@ -2,6 +2,7 @@ import cv2
 import mediapipe as mp
 import serial
 import time
+from vision_io import ModeSender
 
 # ===================== 核心配置 =====================
 # 串口配置（统一 115200 波特率，与 ESP32 保持一致）
@@ -11,21 +12,12 @@ TIMEOUT = 1
 
 ser = None
 try:
-    ser = serial.Serial(SERIAL_PORT, BAUDRATE, timeout=TIMEOUT)
+    ser = serial.Serial(SERIAL_PORT, BAUDRATE, timeout=TIMEOUT, write_timeout=TIMEOUT)
     time.sleep(2)  # 给串口初始化时间
     print(f"✅ 串口连接成功：{SERIAL_PORT} @ {BAUDRATE}")
 except Exception as e:
     print(f"❌ 串口连接失败：{e}")
     ser = None
-
-# ===================== 串口发送函数 =====================
-def send_to_esp32(data):
-    if ser and ser.is_open:
-        try:
-            ser.write((str(data) + '\n').encode('utf-8'))
-            print(f"📤 发送串口指令：{data}")
-        except Exception as e:
-            print(f"❌ 串口发送失败：{e}")
 
 mp_hands = mp.solutions.hands
 mp_draw = mp.solutions.drawing_utils
@@ -62,7 +54,7 @@ def get_gesture(landmark):
     else:
         return finger_count
 
-last_send = None
+sender = ModeSender(ser)
 
 while True:
     ret, frame = cap.read()
@@ -82,11 +74,7 @@ while True:
     # 串口发送逻辑
     if gesture is not None:
         cv2.putText(frame, f"GESTURE: {gesture}", (40, 60), cv2.FONT_HERSHEY_SIMPLEX, 1.3, (0, 255, 0), 2)
-        if gesture != last_send:
-            send_to_esp32(gesture)
-            last_send = gesture
-    else:
-        last_send = None
+    sender.send(gesture)
 
     cv2.imshow("Gesture", frame)
     if cv2.waitKey(1) == 27: break

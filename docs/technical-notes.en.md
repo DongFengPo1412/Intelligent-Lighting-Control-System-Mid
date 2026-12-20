@@ -134,10 +134,12 @@ Tetris stores a 16×16 array and uses x=3..12 as a ten-column playfield with sid
 These are interaction scenes, without recognition-window or timing evidence; they do not establish accuracy, algorithm output, or 30 FPS throughput.
 
 - [run_gesture.py](../jetson-nano-py36/run_gesture.py): MediaPipe Hands for one hand; compares thumb x and other fingertips/joints in y, emitting finger counts 0–5.
-- `run_gesture2.py`: adds a 0.02 y threshold for four fingers; victory takes priority as 6, fist as 7, open hand as 5, and other poses still emit counts 1–4. Rules depend on orientation/mirroring; no rotation-invariant classifier or project-trained gesture network exists. Only changed results are sent, with deduplication reset on hand loss; no temporal voting.
-- `face_system_cn.py`: Haar detection, grayscale 100×100 crops, OpenCV LBPH training/prediction; full local retraining at startup and T. S saves the first detected face under an entered directory name; Q exits. `conf<80` is a distance threshold, not 80% probability. `ylk→1` means red and `zzc→2` means blue; the local guide's “2 green” is outdated wording.
+- `run_gesture2.py`: adds a 0.02 y threshold for four fingers; victory takes priority as 6, fist as 7, open hand as 5, and other poses still emit counts 1–4. Rules depend on orientation/mirroring; no rotation-invariant classifier or project-trained gesture network exists. Successful writes suppress duplicates until the gesture changes or the hand disappears. There is no temporal voting.
+- `face_system_cn.py`: Haar detection, grayscale 100×100 crops, OpenCV LBPH training/prediction; full local retraining at startup and T. S saves a uniquely named crop only when one face is detected. Q or five consecutive failed reads after warm-up release the camera and serial port. `conf<80` is a distance threshold, not 80% probability. `ylk→1` means red and `zzc→2` means blue.
 - [face_system.py](../jetson-nano-py36/face_system.py): headless by default, threshold 95, an additional 0.05 s loop sleep, and no enrollment keys. It is not an equivalent substitute for the preceding script.
 - [face_pyserial.py](../jetson-nano-py36/face_pyserial.py): earlier enrollment version without later uniform crop sizing; the `pickle` import and `DATA_FILE` do not implement model persistence.
+
+The three face scripts train only on readable samples and skip prediction with an empty dataset. Each frame requests at most one mode. Unmapped faces add no command, and conflicting requests leave the current mode unchanged. All five scripts share [vision_io.py](../jetson-nano-py36/vision_io.py). A short or failed local write can be retried on the next two frames if the same input persists. A NUL followed by LF discards any partial command before the next write. A complete write does not confirm execution by the WROOM. Run `python3 tests/test_vision_io.py` from the repository root with OpenCV contrib and NumPy.
 
 There is no `recognizer.update` or saved model, so this is not online incremental learning. Only `faces/ylk/.gitkeep` and `faces/zzc/.gitkeep` are tracked, without face images or trained weights. Main scripts share a camera and `/dev/ttyTHS1` and should run separately; no process resource arbitration is implemented. MediaPipe performs inference, with no code evidence of CUDA acceleration.
 
@@ -145,7 +147,7 @@ There is no `recognizer.update` or saved model, so this is not online incrementa
 
 ## Communication and mode arbitration
 
-S3 UART1/WROOM Serial1 and Jetson Serial2 use 115200 8N1. Modes are decimal plus CR/LF; spectra are `f,beat,b0,...,b15` plus CR/LF. Beat is 0/1 and bands are 0–15. State changes only after complete validation. There is no checksum, sequence, ACK or retransmission.
+S3 UART1/WROOM Serial1 and Jetson Serial2 use 115200 8N1. Modes are decimal plus CR/LF; spectra are `f,beat,b0,...,b15` plus CR/LF. Beat is 0/1 and bands are 0–15. State changes only after complete validation. The protocol has no checksum, sequence number, ACK or ACK-based retransmission.
 
 Ordinary display submissions retain the >30 ms gate. Spectrum rendering follows valid input and continues decaying after input stops. These are scheduling settings, not measured FPS or hard-real-time guarantees.
 

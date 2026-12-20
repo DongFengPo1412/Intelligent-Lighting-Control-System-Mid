@@ -38,6 +38,7 @@ Verification includes 34 WebAssembly checks, a TTS sequencing test, a WROOM firm
 │   ├── face_system_cn.py
 │   ├── face_system.py
 │   ├── face_pyserial.py
+│   ├── vision_io.py
 │   └── faces/
 └── docs/
     ├── images/
@@ -125,7 +126,7 @@ cd jetson-nano-py36
 python3 run_gesture2.py
 ```
 
-The command requests red; it is not a hardware ACK. Confirm WROOM logs and the physical display. Stop gestures before running `python3 face_system_cn.py`. Both use GUI windows: Esc exits gestures; S enrolls, T retrains, and Q exits faces. Only face directories named `ylk`/`zzc` trigger 1/2; other names can be recognized without triggering these modes. After S, enter a name in the terminal and press T after saving to update the model. Keep face images local.
+The command requests red; it is not a hardware ACK. Confirm WROOM logs and the physical display. Stop gestures before running `python3 face_system_cn.py`. Both use GUI windows: Esc exits gestures; S enrolls, T retrains, and Q exits faces. Only face directories named `ylk`/`zzc` trigger 1/2; other names can be recognized without triggering these modes. Keep `vision_io.py` alongside the scripts. Show exactly one face, press S and enter a name in the terminal. Verify the save message before pressing T to retrain. Empty folders and unreadable images do not add labels. Keep face images local.
 
 <a id="operation"></a>
 

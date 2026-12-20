@@ -134,10 +134,12 @@ i(x,y)=16y+\begin{cases}x,&y\bmod2=0\\15-x,&y\bmod2=1\end{cases},\qquad 0\le x,y
 图片展示操作场景，没有识别窗口或计时数据，不能证明识别准确率、算法输出或 30 FPS 吞吐。
 
 - [run_gesture.py](../jetson-nano-py36/run_gesture.py)：MediaPipe Hands 单手关键点，拇指比较 x，其余比较指尖与近端关节 y，发送手指数 0–5。
-- `run_gesture2.py`：四指增加 y 差 0.02 阈值；胜利优先映射 6、握拳 7、五指全伸 5，其余仍发送计数 1–4。规则依赖手朝向和镜像，没有旋转不变分类器或自训练手势网络。只有结果变化才发送，手离开会重置去重状态；没有时间多数投票。
-- `face_system_cn.py`：Haar 级联检测、灰度 ROI 缩放到 100×100、OpenCV LBPH 训练／预测；启动和 T 键重新从本地图片训练。S 保存第一张检测脸并询问目录名，Q 退出。阈值 `conf<80` 是距离判定，不是 80% 概率。`ylk→1` 红、`zzc→2` 蓝；本地指南里写“2 绿”是旧文字错误。
+- `run_gesture2.py`：四指增加 y 差 0.02 阈值；胜利优先映射 6、握拳 7、五指全伸 5，其余仍发送计数 1–4。规则依赖手朝向和镜像，没有旋转不变分类器或自训练手势网络。写入成功后抑制重复指令，手势变化或手离开后可再次发送。没有时间多数投票。
+- `face_system_cn.py`：Haar 级联检测、灰度 ROI 缩放到 100×100、OpenCV LBPH 训练／预测；启动和 T 键重新从本地图片训练。仅检测到一张人脸时，按 S 输入目录名并以独立文件名保存。按 Q 或预热后连续 5 次读帧失败会释放摄像头和串口。阈值 `conf<80` 是距离判定，不是 80% 概率。`ylk→1` 红、`zzc→2` 蓝。
 - [face_system.py](../jetson-nano-py36/face_system.py)：无屏默认版，阈值 95，每循环额外 sleep 0.05 s，无内置登记按键；不是前者的完全等价替代。
 - [face_pyserial.py](../jetson-nano-py36/face_pyserial.py)：较早登记版，缺少统一 ROI 尺寸等后续处理；`pickle` 导入及 `DATA_FILE` 并未形成实际模型持久化。
+
+三个人脸入口只使用可读样本训练，样本为空时跳过预测。逐帧汇总映射结果，未映射的人脸不参与决策，指令冲突时维持当前模式，每帧至多发送一个模式。五个入口共用 [vision_io.py](../jetson-nano-py36/vision_io.py)。本机串口写入失败或短写时，若后续帧输入持续相同，最多再尝试两次。下一次写入以 NUL 和 LF 开头，让接收端丢弃残帧。完整写入不代表 WROOM 已执行。安装 OpenCV contrib 和 NumPy 后可在仓库根目录执行 `python3 tests/test_vision_io.py`。
 
 没有调用 `recognizer.update` 或落盘保存模型，不能称在线增量训练。仓库只跟踪 `faces/ylk/.gitkeep` 和 `faces/zzc/.gitkeep`，不含训练脸图或已训练模型。两个主要脚本占用同一摄像头和 `/dev/ttyTHS1`，应分别运行；未实现多进程资源仲裁。MediaPipe 推理由其库完成，没有证据表明代码使用 CUDA 加速。
 
@@ -145,7 +147,7 @@ i(x,y)=16y+\begin{cases}x,&y\bmod2=0\\15-x,&y\bmod2=1\end{cases},\qquad 0\le x,y
 
 ## 通信与模式仲裁
 
-S3 UART1、WROOM Serial1和Jetson Serial2使用115200 8N1；模式帧为十进制加CR/LF，频谱为 `f,beat,b0,...,b15` 加CR/LF。节拍仅0/1，频带0–15，完整通过校验后才修改显示状态。无校验和、序号、ACK或重发。
+S3 UART1、WROOM Serial1和Jetson Serial2使用115200 8N1；模式帧为十进制加CR/LF，频谱为 `f,beat,b0,...,b15` 加CR/LF。节拍仅0/1，频带0–15，完整通过校验后才修改显示状态。协议无校验和、序号、ACK 或基于应答的重发。
 
 正常显示仍使用大于30 ms的提交门槛；频谱随有效输入刷新，并在断流后继续衰减。这是调度参数，不是实测帧率或硬实时保证。
 
