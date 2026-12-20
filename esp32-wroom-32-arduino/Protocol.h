@@ -39,7 +39,8 @@ public:
             buffer_[count_]='\0';count_=0;return buffer_;
         }
         if (!overflow_) {
-            if (count_+1<sizeof(buffer_)) buffer_[count_++]=c;
+            // A NUL must invalidate the entire line, including any valid prefix.
+            if (c!='\0' && count_+1<sizeof(buffer_)) buffer_[count_++]=c;
             else {count_=0;overflow_=true;}
         }
         return nullptr;

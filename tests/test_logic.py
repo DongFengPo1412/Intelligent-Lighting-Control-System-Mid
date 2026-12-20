@@ -99,6 +99,12 @@ extern "C" int run_tests(){
     Line line;for(int i=0;i<100;++i)line.Push('9');line.Push('1');
     if(line.Push('\n'))return 9;
     line.Push('1');const char*s=line.Push('\n');if(!s||s[0]!='1'||s[1])return 10;
+    const char badMode[]="19\0xx\n";
+    for(unsigned i=0;i<sizeof(badMode)-1;++i)if(line.Push(badMode[i]))return 32;
+    const char badSpectrum[]=SILENCE "\0x\r\n";
+    for(unsigned i=0;i<sizeof(badSpectrum)-1;++i)if(line.Push(badSpectrum[i]))return 33;
+    line.Push('2');line.Push('1');
+    if(!ParseMode(line.Push('\r'),mode)||mode!=21||line.Push('\n'))return 34;
     snakeLen=255;for(int i=0;i<255;i++){snakeX[i]=i%16;snakeY[i]=i/16;}
     if(!placeSnakeFood()||foodX!=15||foodY!=15)return 11;
     snakeX[255]=15;snakeY[255]=15;snakeLen=256;if(placeSnakeFood())return 12;
@@ -182,7 +188,7 @@ extern "C" int run_tests(){
     out.mkdir(parents=True,exist_ok=True);cpp=out/'logic.cpp';wasm=out/'logic.wasm'
     cpp.write_text(pre+core+tests,encoding='utf-8');env=os.environ.copy();env['TMP']=env['TEMP']=str(out.resolve())
     subprocess.run([a.clang,'--target=wasm32','-std=c++11','-fno-builtin','-nostdlib','-nostdinc++','--sysroot='+a.sysroot,'-I',str(board),'-Wl,--no-entry','-Wl,--export=run_tests',str(cpp),'-o',str(wasm)],check=True,env=env)
-    js='WebAssembly.instantiate(require("fs").readFileSync(process.argv[1])).then(x=>{let n=x.instance.exports.run_tests();console.log({cases:31,failedCase:n});process.exitCode=n;})'
+    js='WebAssembly.instantiate(require("fs").readFileSync(process.argv[1])).then(x=>{let n=x.instance.exports.run_tests();console.log({cases:34,failedCase:n});process.exitCode=n;})'
     subprocess.run([a.node,'-e',js,str(wasm)],check=True)
 
 

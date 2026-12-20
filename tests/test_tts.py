@@ -140,7 +140,14 @@ struct Audio {
         ''' + audio[audio.index("if (decoded && epoch"):audio.index("audio_queue_cv_.notify_all();",audio.index("if (decoded && epoch"))] + '''
     }
 };
+#define ESP_LOGI(...)
+struct Protocol {
+    int aborts = 0;
+    void SendAbortSpeaking(int) { ++aborts; }
+};
 struct App {
+    Protocol remote;
+    Protocol *protocol_ = &remote;
     int state = kDeviceStateListening, listening_mode_ = 0;
     Audio audio_service_;
     std::atomic<unsigned> scheduled_audio_{0};
@@ -153,6 +160,7 @@ struct App {
     void start() ''' + block(app,'if (strcmp(state->valuestring, "start")') + '''
     void stop() ''' + block(app,'if (strcmp(state->valuestring, "stop")') + '''
     void incoming(std::unique_ptr<AudioStreamPacket> packet) ''' + block(app,'protocol_->OnIncomingAudio(') + '''
+    void AbortSpeaking(int reason) ''' + block(app,'void Application::AbortSpeaking(') + '''
     void send(int value) { incoming(std::make_unique<int>(value)); }
 };
 int main() {
@@ -173,8 +181,17 @@ int main() {
     assert(audio.audio_playback_queue_.empty());
     audio.publish(audio.decoder_epoch_,4);
     assert(audio.audio_playback_queue_.front()==4);
-    app.aborted_=true; app.send(5); app.drain();
-    assert(packets.size()==1);
+    for(int i=0;i<19;++i) app.send(i+5);
+    app.drain();
+    assert(packets.size()==20);
+    old=audio.decoder_epoch_;
+    auto spectrum=audio.spectrum_epoch_;
+    app.AbortSpeaking(1);
+    app.send(24); app.drain();
+    audio.publish(old,25);
+    assert(app.aborted_ && app.remote.aborts==1);
+    assert(packets.empty() && audio.audio_playback_queue_.empty());
+    assert(audio.decoder_epoch_!=old && audio.spectrum_epoch_!=spectrum);
     app.start();
     for(int i=0;i<100;++i) app.send(i);
     assert(app.scheduled_audio_==40);
