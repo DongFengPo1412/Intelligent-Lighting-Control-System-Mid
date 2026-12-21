@@ -688,10 +688,12 @@ void Application::ToggleChatState() {
 }
 
 void Application::StartListening() {
+    manual_listening_requested_ = true;
     xEventGroupSetBits(event_group_, MAIN_EVENT_START_LISTENING);
 }
 
 void Application::StopListening() {
+    manual_listening_requested_ = false;
     xEventGroupSetBits(event_group_, MAIN_EVENT_STOP_LISTENING);
 }
 
@@ -721,8 +723,8 @@ void Application::HandleToggleChatEvent() {
         if (!protocol_->IsAudioChannelOpened()) {
             SetDeviceState(kDeviceStateConnecting);
             // Schedule to let the state change be processed first (UI update)
-            Schedule([this, mode]() {
-                ContinueOpenAudioChannel(mode);
+            Schedule([this, mode, request = ++channel_request_]() {
+                if (EnsureAudioChannel(request, false)) SetListeningMode(mode);
             });
             return;
         }
@@ -734,19 +736,22 @@ void Application::HandleToggleChatEvent() {
     }
 }
 
-void Application::ContinueOpenAudioChannel(ListeningMode mode) {
-    // Check state again in case it was changed during scheduling
-    if (GetDeviceState() != kDeviceStateConnecting) {
-        return;
-    }
+bool Application::EnsureAudioChannel(unsigned request, bool manual) {
+    // A new request can already be Connecting when an older callback runs.
+    auto current = [this, request]() {
+        return request == channel_request_ && GetDeviceState() == kDeviceStateConnecting;
+    };
+    if (!current()) return false;
 
-    if (!protocol_->IsAudioChannelOpened()) {
-        if (!protocol_->OpenAudioChannel()) {
-            return;
-        }
+    // The release callback can run even while the main task is blocked in OpenAudioChannel.
+    bool opened = protocol_ && (!manual || manual_listening_requested_) &&
+                  (protocol_->IsAudioChannelOpened() || protocol_->OpenAudioChannel());
+    if (!current()) return false;
+    if (!opened || (manual && !manual_listening_requested_)) {
+        SetDeviceState(kDeviceStateIdle);  // Idle re-arms wake detection.
+        return false;
     }
-
-    SetListeningMode(mode);
+    return true;
 }
 
 void Application::HandleStartListeningEvent() {
@@ -766,12 +771,12 @@ void Application::HandleStartListeningEvent() {
         return;
     }
     
+    if (!manual_listening_requested_) return;
     if (state == kDeviceStateIdle) {
         if (!protocol_->IsAudioChannelOpened()) {
             SetDeviceState(kDeviceStateConnecting);
-            // Schedule to let the state change be processed first (UI update)
-            Schedule([this]() {
-                ContinueOpenAudioChannel(kListeningModeManualStop);
+            Schedule([this, request = ++channel_request_]() {
+                if (EnsureAudioChannel(request, true)) SetListeningMode(kListeningModeManualStop);
             });
             return;
         }
@@ -789,7 +794,8 @@ void Application::HandleStopListeningEvent() {
         audio_service_.EnableAudioTesting(false);
         SetDeviceState(kDeviceStateWifiConfiguring);
         return;
-    } else if (state == kDeviceStateListening) {
+    } else if (state == kDeviceStateListening && listening_mode_ == kListeningModeManualStop &&
+               !manual_listening_requested_) {
         if (protocol_) {
             protocol_->SendStopListening();
         }
@@ -807,20 +813,7 @@ void Application::HandleWakeWordDetectedEvent() {
     ESP_LOGI(TAG, "Wake word detected: %s (state: %d)", wake_word.c_str(), (int)state);
 
     if (state == kDeviceStateIdle) {
-        audio_service_.EncodeWakeWord();
-        auto wake_word = audio_service_.GetLastWakeWord();
-
-        if (!protocol_->IsAudioChannelOpened()) {
-            SetDeviceState(kDeviceStateConnecting);
-            // Schedule to let the state change be processed first (UI update),
-            // then continue with OpenAudioChannel which may block for ~1 second
-            Schedule([this, wake_word]() {
-                ContinueWakeWordInvoke(wake_word);
-            });
-            return;
-        }
-        // Channel already opened, continue directly
-        ContinueWakeWordInvoke(wake_word);
+        WakeWordInvoke(wake_word);
     } else if (state == kDeviceStateSpeaking || state == kDeviceStateListening) {
         AbortSpeaking(kAbortReasonWakeWordDetected);
         // Clear send queue to avoid sending residues to server
@@ -842,18 +835,8 @@ void Application::HandleWakeWordDetectedEvent() {
     }
 }
 
-void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
-    // Check state again in case it was changed during scheduling
-    if (GetDeviceState() != kDeviceStateConnecting) {
-        return;
-    }
-
-    if (!protocol_->IsAudioChannelOpened()) {
-        if (!protocol_->OpenAudioChannel()) {
-            audio_service_.EnableWakeWordDetection(true);
-            return;
-        }
-    }
+void Application::ContinueWakeWordInvoke(const std::string& wake_word, unsigned request) {
+    if (!EnsureAudioChannel(request, false)) return;
 
     ESP_LOGI(TAG, "Wake word detected: %s", wake_word.c_str());
 #if CONFIG_SEND_WAKE_WORD_DATA
@@ -1048,18 +1031,17 @@ void Application::WakeWordInvoke(const std::string& wake_word) {
     auto state = GetDeviceState();
     
     if (state == kDeviceStateIdle) {
+        // Use the same guarded transition for an existing channel and a new one.
+        if (!SetDeviceState(kDeviceStateConnecting)) return;
+        const unsigned request = ++channel_request_;
         audio_service_.EncodeWakeWord();
-
-        if (!protocol_->IsAudioChannelOpened()) {
-            SetDeviceState(kDeviceStateConnecting);
-            // Schedule to let the state change be processed first (UI update)
-            Schedule([this, wake_word]() {
-                ContinueWakeWordInvoke(wake_word);
+        if (protocol_->IsAudioChannelOpened()) {
+            ContinueWakeWordInvoke(wake_word, request);
+        } else {
+            Schedule([this, wake_word, request]() {
+                ContinueWakeWordInvoke(wake_word, request);
             });
-            return;
         }
-        // Channel already opened, continue directly
-        ContinueWakeWordInvoke(wake_word);
     } else if (state == kDeviceStateSpeaking) {
         Schedule([this]() {
             AbortSpeaking(kAbortReasonNone);

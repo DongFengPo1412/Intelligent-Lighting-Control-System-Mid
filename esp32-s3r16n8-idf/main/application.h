@@ -132,6 +132,8 @@ private:
     esp_timer_handle_t clock_timer_handle_ = nullptr;
     DeviceStateMachine state_machine_;
     ListeningMode listening_mode_ = kListeningModeAutoStop;
+    std::atomic<bool> manual_listening_requested_{false};
+    std::atomic<unsigned> channel_request_{0};
     AecMode aec_mode_ = kAecOff;
     std::string last_error_message_;
     AudioService audio_service_;
@@ -155,8 +157,8 @@ private:
     void HandleNetworkDisconnectedEvent();
     void HandleActivationDoneEvent();
     void HandleWakeWordDetectedEvent();
-    void ContinueOpenAudioChannel(ListeningMode mode);
-    void ContinueWakeWordInvoke(const std::string& wake_word);
+    bool EnsureAudioChannel(unsigned request, bool manual);
+    void ContinueWakeWordInvoke(const std::string& wake_word, unsigned request);
 
     // Activation task (runs in background)
     void ActivationTask();

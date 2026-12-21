@@ -1,4 +1,4 @@
-"""Replay S3 TTS and Opus recovery with a host C++20 compiler."""
+"""Replay S3 listening, TTS and Opus recovery with a host C++20 compiler."""
 import argparse
 from pathlib import Path
 import subprocess
@@ -284,6 +284,164 @@ void check_encoder() {
 '''
 
 
+def listening_fixture():
+    """Exercise the firmware event handlers with a delayed audio transport."""
+    main = Path(__file__).resolve().parents[1] / 'esp32-s3r16n8-idf/main'
+    app = (main / 'application.cc').read_text(encoding='utf-8')
+    protocol = (main / 'protocols/protocol.h').read_text(encoding='utf-8')
+    machine = (main / 'device_state_machine.cc').read_text(encoding='utf-8')
+    idle = block(app, 'void Application::HandleStateChangedEvent()').split('case kDeviceStateIdle:')[1].split('break;')[0]
+    idle = idle[idle.index('audio_service_.EnableVoiceProcessing'):].strip()
+    return r'''
+#include <atomic>
+#include <cassert>
+#include <deque>
+#include <functional>
+#include <string>
+
+namespace listening {
+#define ESP_LOGI(...)
+#define ESP_LOGE(...)
+#define CONFIG_SEND_WAKE_WORD_DATA 1
+''' + (main / 'device_state.h').read_text(encoding='utf-8') + '''
+enum ListeningMode ''' + block(protocol, 'enum ListeningMode') + r''';
+enum { kAbortReasonNone, kAbortReasonWakeWordDetected };
+namespace Lang { namespace Sounds { int OGG_POPUP; } }
+struct Protocol {
+    bool open=false, succeed=true;
+    int opens=0, stops=0, detected=0;
+    std::function<void()> during_open;
+    void CloseAudioChannel() { open=false; }
+    bool IsAudioChannelOpened() { return open; }
+    bool OpenAudioChannel() {
+        ++opens;
+        if (during_open) during_open();
+        return open=succeed;
+    }
+    void SendStopListening() { ++stops; }
+    void SendStartListening(int) {}
+    void SendAudio(int) {}
+    void SendWakeWordDetected(const std::string& word) { assert(word=="test"); ++detected; }
+};
+struct Audio {
+    bool enabled=false;
+    int encoded=0;
+    void EnableAudioTesting(bool) {}
+    void EnableVoiceProcessing(bool) {}
+    void EnableWakeWordDetection(bool enable) { enabled=enable; }
+    void PlaySound(int) {}
+    void EncodeWakeWord() { ++encoded; }
+    std::string GetLastWakeWord() { return "test"; }
+    int PopPacketFromSendQueue() { return 0; }
+    int PopWakeWordPacket() { return 0; }
+};
+struct App {
+    DeviceState state=kDeviceStateIdle;
+    Protocol channel;
+    Protocol* protocol_=&channel;
+    Audio audio_service_;
+    bool play_popup_on_listening_=false;
+    ListeningMode listening_mode_=kListeningModeAutoStop;
+    std::atomic<bool> manual_listening_requested_{false};
+    std::atomic<unsigned> channel_request_{0};
+    bool EnsureAudioChannel(unsigned request, bool manual) ''' + block(app, 'bool Application::EnsureAudioChannel(') + r'''
+    int event_group_=0;
+    enum { MAIN_EVENT_START_LISTENING=1, MAIN_EVENT_STOP_LISTENING=2 };
+    void xEventGroupSetBits(int& bits, int flag) { bits |= flag; }
+    std::deque<std::function<void()>> fifo;
+    void Schedule(std::function<void()> f) { fifo.push_back(std::move(f)); }
+    void drain() { while (!fifo.empty()) { fifo.front()(); fifo.pop_front(); } }
+    void batch() {
+        int bits=event_group_;
+        event_group_=0;
+        ''' + app[app.index('if (bits & MAIN_EVENT_START_LISTENING)'):app.index('if (bits & MAIN_EVENT_SEND_AUDIO)')].rstrip() + '''
+    }
+    DeviceState GetDeviceState() { return state; }
+    bool valid(DeviceState from, DeviceState to) ''' + block(machine, 'bool DeviceStateMachine::IsValidTransition(') + '''
+    bool SetDeviceState(DeviceState next) {
+        assert(valid(state, next));
+        state=next;
+        if (state==kDeviceStateIdle) {
+            ''' + idle + '''
+        }
+        return true;
+    }
+    ListeningMode GetDefaultListeningMode() { return kListeningModeAutoStop; }
+    void AbortSpeaking(int) {}
+''' + '\n'.join(
+        '    void ' + sig + ' ' + block(app, 'void Application::' + sig)
+        for sig in (
+            'StartListening()', 'StopListening()', 'HandleStartListeningEvent()',
+            'HandleStopListeningEvent()',
+            'HandleWakeWordDetectedEvent()', 'ContinueWakeWordInvoke(const std::string& wake_word, unsigned request)',
+            'WakeWordInvoke(const std::string& wake_word)', 'SetListeningMode(ListeningMode mode)',
+        )
+    ) + r'''
+};
+void check() {
+    for (int release : {0,1,2}) {
+        App tap;
+        tap.StartListening();
+        if (release==0) tap.StopListening();  // same batch
+        tap.batch();
+        if (release==1) { tap.StopListening(); tap.batch(); }
+        if (release==2) tap.channel.during_open=[&] { tap.StopListening(); };
+        tap.drain();
+        assert(tap.state==kDeviceStateIdle && tap.channel.stops==0);
+        assert(tap.channel.opens==(release==2));
+    }
+    App hold;
+    hold.StartListening(); hold.batch(); hold.drain();
+    assert(hold.state==kDeviceStateListening && hold.listening_mode_==kListeningModeManualStop);
+    hold.StopListening(); hold.batch();
+    assert(hold.channel.open && hold.channel.stops==1 && hold.state==kDeviceStateIdle);
+    hold.HandleWakeWordDetectedEvent(); hold.drain();
+    assert(hold.channel.opens==1 && hold.channel.detected==1 && hold.state==kDeviceStateListening);
+    for (bool opened : {false,true}) {
+        for (bool explicit_call : {false,true}) {
+            App wake;
+            wake.channel.open=opened;
+            if (explicit_call) wake.WakeWordInvoke("test");
+            else wake.HandleWakeWordDetectedEvent();
+            wake.StopListening(); wake.batch(); wake.drain();
+            assert(wake.channel.opens==!opened && wake.audio_service_.encoded==1);
+            assert(wake.channel.detected==1 && wake.state==kDeviceStateListening);
+            wake.StopListening(); wake.batch();
+            assert(wake.state==kDeviceStateListening && wake.channel.stops==0);
+        }
+    }
+    App fast;
+    fast.StartListening(); fast.StopListening(); fast.StartListening();
+    fast.batch(); fast.drain();
+    assert(fast.state==kDeviceStateListening && fast.channel.stops==0);
+    App failed;
+    failed.channel.succeed=false;
+    failed.HandleWakeWordDetectedEvent(); failed.drain();
+    assert(failed.state==kDeviceStateIdle && failed.audio_service_.enabled);
+    assert(failed.channel.detected==0);
+    App stale;
+    stale.HandleWakeWordDetectedEvent();
+    stale.SetDeviceState(kDeviceStateIdle);
+    stale.drain();
+    assert(stale.channel.opens==0 && stale.audio_service_.enabled);
+    App replaced;
+    replaced.HandleWakeWordDetectedEvent();
+    replaced.SetDeviceState(kDeviceStateIdle);
+    replaced.StartListening(); replaced.batch(); replaced.drain();
+    assert(replaced.channel.detected==0 && replaced.state==kDeviceStateListening);
+    assert(replaced.listening_mode_==kListeningModeManualStop);
+    App interrupted;
+    interrupted.channel.during_open=[&] { interrupted.SetDeviceState(kDeviceStateIdle); };
+    interrupted.HandleWakeWordDetectedEvent(); interrupted.drain();
+    assert(interrupted.state==kDeviceStateIdle && interrupted.channel.detected==0);
+}
+#undef ESP_LOGI
+#undef ESP_LOGE
+#undef CONFIG_SEND_WAKE_WORD_DATA
+}
+'''
+
+
 def fixture():
     main = Path(__file__).resolve().parents[1] / 'esp32-s3r16n8-idf/main'
     app = (main / 'application.cc').read_text(encoding='utf-8')
@@ -296,7 +454,7 @@ def fixture():
     listening = states.split('case kDeviceStateListening:')[1].split('break;')[0]
     listening = listening[listening.index('if (play_popup_on_listening_'):listening.index('#ifdef')]
     assert 'ResetDecoder' not in speaking
-    return playback_fixture() + rate_fixture(audio) + encoder_fixture(audio) + r'''
+    return listening_fixture() + playback_fixture() + rate_fixture(audio) + encoder_fixture(audio) + r'''
 #include <atomic>
 #include <cassert>
 #include <deque>
@@ -402,6 +560,7 @@ struct App {
     void send(int value) { incoming(std::make_unique<int>(value)); }
 };
 int main() {
+    listening::check();
     check_playback();
     check_rates();
     uplink::check_encoder();
@@ -504,4 +663,4 @@ if __name__ == '__main__':
             flags = ['-std=c++20', '-pthread', str(src), '-o', str(exe)]
         subprocess.run([args.cxx, *flags], check=True, cwd=root)
         subprocess.run([exe], check=True, cwd=root, timeout=15)
-        print('PASS: invalid TTS state, coalesced and split TTS turns, final playback windows, stop/abort, decoder reset, sample-rate recovery, Opus encoder retry and bounded packet admission')
+        print('PASS: manual release and wake transitions, invalid TTS state, coalesced and split TTS turns, final playback windows, stop/abort, decoder reset, sample-rate recovery, Opus encoder retry and bounded packet admission')

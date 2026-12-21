@@ -61,7 +61,7 @@ Equations, band boundaries, game details, and protocol issues are in the [techni
 
 [Watch the course demonstration](https://www.bilibili.com/video/BV192GR6kEHy). These images and video illustrate the course prototype; they do not establish FFT latency, recognition accuracy, or performance of the current single-panel revision. Vision frames are included in the [technical notes](docs/technical-notes.en.md#vision).
 
-Verification includes 34 WebAssembly checks, [TTS sequencing, sample-rate recovery and Opus encoder retry tests](tests/test_tts.py), a WROOM firmware build and compilation of six S3 source files.
+Verification includes 34 WebAssembly checks, [push-to-talk, wake word, TTS sequencing, sample-rate recovery and Opus encoder retry tests](tests/test_tts.py), a WROOM firmware build and compilation of six S3 source files.
 
 ## Quick start
 
@@ -87,6 +87,8 @@ The repository uses the [MIT License](LICENSE). The S3 tree retains XiaoZhi clie
 The firmware sends a beat flag and sixteen bands in silence frames and validates spectrum field count/ranges before updating. After 500 ms without a valid frame, decay continues every 30 ms; zero input no longer forces a lit bottom row. Serial reception uses a fixed 96-byte buffer, discards oversized frames and frames containing NUL through the next delimiter, permits modes 0–16 and 19–22, and requires CR/LF from every sender. Explicit valid mode commands, including 0, can exit music immediately instead of being discarded by the old guard.
 
 Connect S3 GPIO17 TX to WROOM GPIO16 RX with signal ground. Reverse UART is unused: WROOM TX is -1 and S3 does not assign GPIO18 to RX. GPIO18 remains available to the lamp controller; remove the old WROOM-to-S3 reverse wire. Confirm the actual board wiring before operation.
+
+Releasing the push-to-talk button before the audio channel opens cancels manual listening. The S3 can wake on a new or reused channel. If opening the channel fails, it returns to standby and resumes wake word detection.
 
 The S3 ignores TTS events with a missing, non-string or unknown `state` and preserves the current playback and listening state. The main task processes TTS start, audio packets and stop in queue order, resetting the decoder before accepting the first packet of a new turn. In automatic mode, voice processing pauses at TTS start, even for a short reply. It resumes after the last PCM packet and all complete 512-sample spectrum windows have been processed. An explicit interruption discards queued audio and invalidates pending decode results. Exiting music mode or resetting the decoder discards any partial window.
 
