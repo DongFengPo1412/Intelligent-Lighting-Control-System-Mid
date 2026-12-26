@@ -21,6 +21,11 @@ public:
         }
     }
 
+    void ClearHistory() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        history_.clear();  // Leave an already submitted clip with the encoder.
+    }
+
     void Store(const int16_t* data, size_t samples) {
         std::lock_guard<std::mutex> lock(mutex_);
         history_.emplace_back(data, data + samples);

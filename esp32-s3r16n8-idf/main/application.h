@@ -158,7 +158,7 @@ private:
     void HandleNetworkConnectedEvent();
     void HandleNetworkDisconnectedEvent();
     void HandleActivationDoneEvent();
-    void HandleWakeWordDetectedEvent();
+    void HandleWakeWordDetectedEvent(bool manual_event);
     bool EnsureAudioChannel(unsigned request, bool manual);
     void ContinueWakeWordInvoke(const std::string& wake_word, unsigned request);
 

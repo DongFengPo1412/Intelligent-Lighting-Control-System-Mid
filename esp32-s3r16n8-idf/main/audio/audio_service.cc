@@ -228,6 +228,7 @@ void AudioService::Stop() {
     service_stopped_ = true;
     // OTA failure can restart this service without recreating the AFE worker.
     if (audio_processor_initialized_) audio_processor_->Stop();
+    if (wake_word_initialized_) wake_word_->Stop();
     xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING |
         AS_EVENT_WAKE_WORD_RUNNING |
         AS_EVENT_AUDIO_PROCESSOR_RUNNING);
@@ -339,12 +340,13 @@ void AudioService::AudioInputTask() {
         if (bits & (AS_EVENT_WAKE_WORD_RUNNING | AS_EVENT_AUDIO_PROCESSOR_RUNNING)) {
             // Stop/Start can finish while the microphone read is blocked.
             const auto session = audio_processor_->InputSession();
+            const auto wake_session = (bits & AS_EVENT_WAKE_WORD_RUNNING) ? wake_word_->InputSession() : 0;
             const bool voice = (bits & AS_EVENT_AUDIO_PROCESSOR_RUNNING) && audio_processor_->IsRunning();
             int samples = 160; // 10ms
             std::vector<int16_t> data;
             if (ReadAudioData(data, 16000, samples)) {
                 if (bits & AS_EVENT_WAKE_WORD_RUNNING) {
-                    wake_word_->Feed(data);
+                    wake_word_->Feed(data, wake_session);
                 }
                 if (voice) {
                     audio_processor_->Feed(std::move(data), session);
@@ -794,8 +796,8 @@ void AudioService::EncodeWakeWord() {
     }
 }
 
-const std::string& AudioService::GetLastWakeWord() const {
-    return wake_word_->GetLastDetectedWakeWord();
+std::string AudioService::TakeWakeWord() {
+    return wake_word_ && !service_stopped_ ? wake_word_->TakeDetectedWakeWord() : std::string{};
 }
 
 std::unique_ptr<AudioStreamPacket> AudioService::PopWakeWordPacket() {

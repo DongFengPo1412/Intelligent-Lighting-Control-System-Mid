@@ -122,24 +122,30 @@ void CustomWakeWord::OnWakeWordDetected(std::function<void(const std::string& wa
 }
 
 void CustomWakeWord::Start() {
+    std::lock_guard<std::mutex> lock(input_buffer_mutex_);
+    if (running_) return;
+    ++session_;
+    last_detected_wake_word_.clear();
+    encoder_.ClearHistory();
     running_ = true;
 }
 
 void CustomWakeWord::Stop() {
-    running_ = false;
-
     std::lock_guard<std::mutex> lock(input_buffer_mutex_);
+    running_ = false;
+    ++session_;
+    last_detected_wake_word_.clear();
+    if (multinet_model_data_) multinet_->clean(multinet_model_data_);
     input_buffer_.clear();
 }
 
-void CustomWakeWord::Feed(const std::vector<int16_t>& data) {
+void CustomWakeWord::Feed(const std::vector<int16_t>& data, uint32_t session) {
     if (multinet_model_data_ == nullptr) {
         return;
     }
 
     std::lock_guard<std::mutex> lock(input_buffer_mutex_);
-    // Check running state inside lock to avoid TOCTOU race with Stop()
-    if (!running_) {
+    if (!running_ || session != InputSession()) {
         return;
     }
 

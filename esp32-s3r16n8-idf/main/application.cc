@@ -249,7 +249,7 @@ void Application::Run() {
         }
 
         if (bits & MAIN_EVENT_WAKE_WORD_DETECTED) {
-            HandleWakeWordDetectedEvent();
+            HandleWakeWordDetectedEvent(bits & (MAIN_EVENT_START_LISTENING | MAIN_EVENT_STOP_LISTENING));
         }
 
         if (bits & MAIN_EVENT_VAD_CHANGE) {
@@ -838,13 +838,17 @@ void Application::HandleStopListeningEvent() {
     }
 }
 
-void Application::HandleWakeWordDetectedEvent() {
-    if (!protocol_) {
-        return;
-    }
+void Application::HandleWakeWordDetectedEvent(bool manual_event) {
+    auto wake_word = audio_service_.TakeWakeWord();
+    if (!protocol_ || wake_word.empty()) return;
 
     auto state = GetDeviceState();
-    auto wake_word = audio_service_.GetLastWakeWord();
+    // A press/release takes precedence even if the state change is still queued.
+    if (manual_event || manual_listening_requested_ ||
+        (state == kDeviceStateListening && listening_mode_ == kListeningModeManualStop)) {
+        if (state == kDeviceStateIdle) audio_service_.EnableWakeWordDetection(true);
+        return;
+    }
     ESP_LOGI(TAG, "Wake word detected: %s (state: %d)", wake_word.c_str(), (int)state);
 
     if (state == kDeviceStateIdle) {
@@ -941,7 +945,8 @@ void Application::HandleStateChangedEvent() {
 
 #ifdef CONFIG_WAKE_WORD_DETECTION_IN_LISTENING
             // Enable wake word detection in listening mode (configured via Kconfig)
-            audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
+            audio_service_.EnableWakeWordDetection(
+                listening_mode_ != kListeningModeManualStop && audio_service_.IsAfeWakeWord());
 #else
             // Disable wake word detection in listening mode
             audio_service_.EnableWakeWordDetection(false);

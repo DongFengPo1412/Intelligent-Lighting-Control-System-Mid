@@ -672,6 +672,10 @@ void McpServer::DoToolCall(int id, const std::string& tool_name, const cJSON* to
                     argument.set_value<bool>(value->valueint == 1);
                     found = true;
                 } else if (argument.type() == kPropertyTypeInteger && cJSON_IsNumber(value)) {
+                    // cJSON truncates fractions and saturates out-of-range numbers in valueint.
+                    if (value->valuedouble != static_cast<double>(value->valueint)) {
+                        throw std::invalid_argument("Expected an integer: " + argument.name());
+                    }
                     argument.set_value<int>(value->valueint);
                     found = true;
                 } else if (argument.type() == kPropertyTypeString && cJSON_IsString(value)) {

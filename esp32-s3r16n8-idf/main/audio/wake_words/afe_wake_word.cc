@@ -96,27 +96,36 @@ void AfeWakeWord::OnWakeWordDetected(std::function<void(const std::string& wake_
 }
 
 void AfeWakeWord::Start() {
+    std::lock_guard<std::mutex> lock(input_buffer_mutex_);
+    if (xEventGroupGetBits(event_group_) & DETECTION_RUNNING_EVENT) return;
+    ++session_;
+    last_detected_wake_word_.clear();
+    encoder_.ClearHistory();
     xEventGroupSetBits(event_group_, DETECTION_RUNNING_EVENT);
 }
 
 void AfeWakeWord::Stop() {
-    if (event_group_) xEventGroupClearBits(event_group_, DETECTION_RUNNING_EVENT);
-
     std::lock_guard<std::mutex> lock(input_buffer_mutex_);
+    StopLocked();
+    last_detected_wake_word_.clear();
+}
+
+void AfeWakeWord::StopLocked() {
+    if (event_group_) xEventGroupClearBits(event_group_, DETECTION_RUNNING_EVENT);
+    ++session_;
     if (afe_data_ != nullptr) {
         afe_iface_->reset_buffer(afe_data_);
     }
     input_buffer_.clear();
 }
 
-void AfeWakeWord::Feed(const std::vector<int16_t>& data) {
+void AfeWakeWord::Feed(const std::vector<int16_t>& data, uint32_t session) {
     if (afe_data_ == nullptr) {
         return;
     }
 
     std::lock_guard<std::mutex> lock(input_buffer_mutex_);
-    // Check running state inside lock to avoid TOCTOU race with Stop()
-    if (!(xEventGroupGetBits(event_group_) & DETECTION_RUNNING_EVENT)) {
+    if (session != InputSession() || !(xEventGroupGetBits(event_group_) & DETECTION_RUNNING_EVENT)) {
         return;
     }
     input_buffer_.insert(input_buffer_.end(), data.begin(), data.end());
@@ -143,10 +152,14 @@ void AfeWakeWord::AudioDetectionTask() {
     while (true) {
         xEventGroupWaitBits(event_group_, DETECTION_RUNNING_EVENT, pdFALSE, pdTRUE, portMAX_DELAY);
 
-        auto res = afe_iface_->fetch_with_delay(afe_data_, portMAX_DELAY);
-        if (res == nullptr || res->ret_value == ESP_FAIL) {
-            continue;;
-        }
+        const auto session = InputSession();
+        if (!(xEventGroupGetBits(event_group_) & DETECTION_RUNNING_EVENT)) continue;
+        // Never hold the input lock during a blocking fetch. Recheck before
+        // touching the result or stopping a detector that may have restarted.
+        auto res = afe_iface_->fetch_with_delay(afe_data_, pdMS_TO_TICKS(40));
+        std::lock_guard<std::mutex> lock(input_buffer_mutex_);
+        if (session != InputSession() || !(xEventGroupGetBits(event_group_) & DETECTION_RUNNING_EVENT) ||
+            !res || res->ret_value == ESP_FAIL || !res->data || res->data_size <= 0) continue;
 
         // Store the wake word data for voice recognition, like who is speaking
         encoder_.Store(res->data, res->data_size / sizeof(int16_t));
@@ -154,7 +167,7 @@ void AfeWakeWord::AudioDetectionTask() {
         if (res->wakeup_state == WAKENET_DETECTED) {
             const auto index = res->wakenet_model_index;
             if (index < 1 || static_cast<size_t>(index) > wake_words_.size()) continue;
-            Stop();
+            StopLocked();
             last_detected_wake_word_ = wake_words_[index - 1];
 
             if (wake_word_detected_callback_) {

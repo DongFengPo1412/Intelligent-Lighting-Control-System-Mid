@@ -49,24 +49,28 @@ void EspWakeWord::OnWakeWordDetected(std::function<void(const std::string& wake_
 }
 
 void EspWakeWord::Start() {
+    std::lock_guard<std::mutex> lock(input_buffer_mutex_);
+    if (running_) return;
+    ++session_;
+    last_detected_wake_word_.clear();
     running_ = true;
 }
 
 void EspWakeWord::Stop() {
-    running_ = false;
-
     std::lock_guard<std::mutex> lock(input_buffer_mutex_);
+    running_ = false;
+    ++session_;
+    last_detected_wake_word_.clear();
     input_buffer_.clear();
 }
 
-void EspWakeWord::Feed(const std::vector<int16_t>& data) {
+void EspWakeWord::Feed(const std::vector<int16_t>& data, uint32_t session) {
     if (wakenet_data_ == nullptr) {
         return;
     }
 
     std::lock_guard<std::mutex> lock(input_buffer_mutex_);
-    // Check running state inside lock to avoid TOCTOU race with Stop()
-    if (!running_) {
+    if (!running_ || session != InputSession()) {
         return;
     }
 

@@ -452,12 +452,15 @@ template<class Detector> void check(int expected_stack) {
         detector.EncodeWakeWordData();
         assert(!detector.GetWakeWordOpus(packet) && packet.empty());
         assert(closes == (failure >= partial_open) && calls == (failure >= process_error));
-        // Resume on the same detector with a new clip spanning two chunks.
+        // A restart drops unsubmitted history, never the clip handed to the worker.
         fault = ok;
+        detector.encoder_.Store(pcm.data(), pcm.size());
+        detector.encoder_.ClearHistory();
         pcm.assign(960, 5);
         detector.encoder_.Store(pcm.data(), 512);
         detector.encoder_.Store(pcm.data(), 448);
         detector.EncodeWakeWordData();
+        detector.encoder_.ClearHistory();
         assert(detector.GetWakeWordOpus(packet) && packet.size() == 1 && packet[0] == 5);
         assert(!detector.GetWakeWordOpus(packet) && packet.empty());
         assert(starts == 1 && closes == 1 + (failure >= partial_open));
@@ -493,6 +496,8 @@ def listening_fixture():
     machine = (main / 'device_state_machine.cc').read_text(encoding='utf-8')
     idle = block(app, 'void Application::HandleStateChangedEvent()').split('case kDeviceStateIdle:')[1].split('break;')[0]
     idle = idle[idle.index('audio_service_.EnableVoiceProcessing'):].strip()
+    listening = block(app, 'void Application::HandleStateChangedEvent()').split('case kDeviceStateListening:')[1]
+    listening = listening[listening.index('if (play_popup_on_listening_'):listening.index('break;')]
     return r'''
 #include <atomic>
 #include <cassert>
@@ -520,7 +525,8 @@ struct Protocol {
         return open=succeed;
     }
     void SendStopListening() { if (before_stop) before_stop(); ++stops; }
-    void SendStartListening(int) {}
+    int starts=0, mode=-1;
+    void SendStartListening(int value) { ++starts; mode=value; }
     int sent=0;
     bool SendAudio(int) { ++sent; return true; }
     void SendWakeWordDetected(const std::string& word) { assert(word=="test"); ++detected; }
@@ -535,9 +541,12 @@ struct Audio {
     void EnableVoiceProcessing(bool enable) { processing=enable; if (!enable) pending=0; }
     bool IsAudioProcessorRunning() { return processing; }
     void EnableWakeWordDetection(bool enable) { enabled=enable; }
+    void WaitForPlaybackQueueEmpty() {}
+    bool IsAfeWakeWord() { return true; }
     void PlaySound(int) {}
     void EncodeWakeWord() { ++encoded; }
-    std::string GetLastWakeWord() { return "test"; }
+    std::string wake_word="test";
+    std::string TakeWakeWord() { auto word=wake_word; wake_word.clear(); return word; }
     int PopPacketFromSendQueue() { return pending ? pending-- : 0; }
     int PopWakeWordPacket() { return 0; }
 };
@@ -572,8 +581,11 @@ struct App {
     void HandleNetworkDisconnectedEvent() {}
     void HandleNetworkConnectedEvent() {}
     void HandleActivationDoneEvent() {}
-    void HandleStateChangedEvent() {}
-    enum { MAIN_EVENT_ACTIVATION_DONE=128, MAIN_EVENT_STATE_CHANGED=256 };
+    void HandleStateChangedEvent() {
+        if (state!=kDeviceStateListening) return;
+        ''' + listening + '''
+    }
+    enum { MAIN_EVENT_ACTIVATION_DONE=128, MAIN_EVENT_STATE_CHANGED=256, MAIN_EVENT_WAKE_WORD_DETECTED=512 };
     void xEventGroupSetBits(int& bits, int flag) { bits |= flag; }
     std::deque<std::function<void()>> fifo;
     void Schedule(std::function<void()> f) { fifo.push_back(std::move(f)); }
@@ -581,7 +593,7 @@ struct App {
     void batch() {
         int bits=event_group_;
         event_group_=0;
-        ''' + app[app.index('if (bits & MAIN_EVENT_NETWORK_CONNECTED)'):app.index('if (bits & MAIN_EVENT_WAKE_WORD_DETECTED)')].rstrip() + '''
+        ''' + app[app.index('if (bits & MAIN_EVENT_NETWORK_CONNECTED)'):app.index('if (bits & MAIN_EVENT_VAD_CHANGE)')].rstrip() + '''
     }
     DeviceState GetDeviceState() { return state; }
     bool valid(DeviceState from, DeviceState to) ''' + block(machine, 'bool DeviceStateMachine::IsValidTransition(') + '''
@@ -594,18 +606,54 @@ struct App {
         return true;
     }
     ListeningMode GetDefaultListeningMode() { return kListeningModeAutoStop; }
-    void AbortSpeaking(int) {}
+    int aborts=0;
+    void AbortSpeaking(int) { ++aborts; }
 ''' + '\n'.join(
         '    void ' + sig + ' ' + block(app, 'void Application::' + sig)
         for sig in (
             'StartListening()', 'StopListening()', 'HandleStartListeningEvent()',
             'HandleStopListeningEvent()', 'HandleToggleChatEvent()', 'TryStartActivation(bool retry_tick)',
-            'HandleWakeWordDetectedEvent()', 'ContinueWakeWordInvoke(const std::string& wake_word, unsigned request)',
+            'HandleWakeWordDetectedEvent(bool manual_event)', 'ContinueWakeWordInvoke(const std::string& wake_word, unsigned request)',
             'WakeWordInvoke(const std::string& wake_word)', 'SetListeningMode(ListeningMode mode)',
         )
     ) + r'''
 };
 void check() {
+    for (bool opened : {true,false}) {
+        App both;
+        both.channel.open=opened;
+        both.StartListening();
+        both.event_group_|=App::MAIN_EVENT_WAKE_WORD_DETECTED;
+        both.batch(); both.drain();
+        assert(both.state==kDeviceStateListening && both.listening_mode_==kListeningModeManualStop);
+        assert(!both.aborts && !both.channel.starts && !both.audio_service_.enabled);
+        both.HandleStateChangedEvent();
+        assert(both.channel.starts==1 && both.channel.mode==kListeningModeManualStop);
+        both.audio_service_.wake_word="test"; // a callback that was already queued
+        both.HandleWakeWordDetectedEvent(false);
+        assert(!both.aborts && both.channel.starts==1 && !both.audio_service_.enabled);
+        both.manual_listening_requested_=false; // release before the main task processes STOP
+        both.audio_service_.wake_word="test";
+        both.HandleWakeWordDetectedEvent(false);
+        assert(!both.aborts && both.channel.starts==1 && !both.audio_service_.enabled);
+        both.audio_service_.wake_word="test";
+        both.StopListening();
+        both.event_group_|=App::MAIN_EVENT_WAKE_WORD_DETECTED;
+        both.batch();
+        assert(both.state==kDeviceStateIdle && both.audio_service_.enabled);
+        assert(!both.channel.detected && both.channel.starts==1 && both.channel.stops==1);
+        both.HandleWakeWordDetectedEvent(false);  // consumed event cannot be replayed
+        assert(!both.channel.detected);
+    }
+    App automatic;
+    automatic.state=kDeviceStateListening;
+    automatic.channel.open=true;
+    automatic.event_group_|=App::MAIN_EVENT_WAKE_WORD_DETECTED;
+    automatic.batch();
+    assert(automatic.channel.starts==1 && automatic.aborts==1 && automatic.audio_service_.enabled);
+    automatic.event_group_|=App::MAIN_EVENT_WAKE_WORD_DETECTED;
+    automatic.batch();
+    assert(automatic.channel.starts==1 && automatic.aborts==1);  // stale event bit
     for (int release : {0,1,2}) {
         App tap;
         tap.StartListening();
@@ -632,14 +680,14 @@ void check() {
     hold.batch();
     assert(!hold.audio_service_.processing && !hold.channel.sent && !hold.audio_service_.pending);
     assert(hold.channel.open && hold.channel.stops==1 && hold.state==kDeviceStateIdle);
-    hold.HandleWakeWordDetectedEvent(); hold.drain();
+    hold.HandleWakeWordDetectedEvent(false); hold.drain();
     assert(hold.channel.opens==1 && hold.channel.detected==1 && hold.state==kDeviceStateListening);
     for (bool opened : {false,true}) {
         for (bool explicit_call : {false,true}) {
             App wake;
             wake.channel.open=opened;
             if (explicit_call) wake.WakeWordInvoke("test");
-            else wake.HandleWakeWordDetectedEvent();
+            else wake.HandleWakeWordDetectedEvent(false);
             wake.StopListening(); wake.batch(); wake.drain();
             assert(wake.channel.opens==!opened && wake.audio_service_.encoded==1);
             assert(wake.channel.detected==1 && wake.state==kDeviceStateListening);
@@ -740,23 +788,23 @@ void check() {
     }
     App failed;
     failed.channel.succeed=false;
-    failed.HandleWakeWordDetectedEvent(); failed.drain();
+    failed.HandleWakeWordDetectedEvent(false); failed.drain();
     assert(failed.state==kDeviceStateIdle && failed.audio_service_.enabled);
     assert(failed.channel.detected==0);
     App stale;
-    stale.HandleWakeWordDetectedEvent();
+    stale.HandleWakeWordDetectedEvent(false);
     stale.SetDeviceState(kDeviceStateIdle);
     stale.drain();
     assert(stale.channel.opens==0 && stale.audio_service_.enabled);
     App replaced;
-    replaced.HandleWakeWordDetectedEvent();
+    replaced.HandleWakeWordDetectedEvent(false);
     replaced.SetDeviceState(kDeviceStateIdle);
     replaced.StartListening(); replaced.batch(); replaced.drain();
     assert(replaced.channel.detected==0 && replaced.state==kDeviceStateListening);
     assert(replaced.listening_mode_==kListeningModeManualStop);
     App interrupted;
     interrupted.channel.during_open=[&] { interrupted.SetDeviceState(kDeviceStateIdle); };
-    interrupted.HandleWakeWordDetectedEvent(); interrupted.drain();
+    interrupted.HandleWakeWordDetectedEvent(false); interrupted.drain();
     assert(interrupted.state==kDeviceStateIdle && interrupted.channel.detected==0);
 }
 #undef ESP_LOGI
@@ -768,6 +816,8 @@ void check() {
 
 def voice_fixture(main, audio):
     """Run real AFE worker and queue admission across deterministic turn changes."""
+    wake = (main / 'audio/wake_words/afe_wake_word.cc').read_text(encoding='utf-8')
+    detector = (main / 'audio/wake_word.h').read_text(encoding='utf-8')
     voice = (main / 'audio/processors/afe_audio_processor.cc').read_text(encoding='utf-8')
     direct = (main / 'audio/processors/no_audio_processor.cc').read_text(encoding='utf-8')
     codec = (main / 'audio/codecs/no_audio_codec.cc').read_text(encoding='utf-8')
@@ -781,7 +831,7 @@ namespace turns {
 #define pdMS_TO_TICKS(n) (n)
 enum {VAD_SPEECH, VAD_SILENCE, PROCESSOR_RUNNING=1, portMAX_DELAY=-1, pdFALSE=0, pdTRUE=1,
       ESP_FAIL=-1, kAudioTaskTypeEncodeToSendQueue, MAX_ENCODE_TASKS_IN_QUEUE=2, MAX_TIMESTAMPS_IN_QUEUE=2};
-struct Packet { int16_t* data; int data_size, vad_state; int ret_value=0; };
+struct Packet { int16_t* data; int data_size, vad_state; int ret_value=0, wakeup_state=1, wakenet_model_index=1; };
 struct Reader {
     std::deque<Packet> pending;
     Packet last;
@@ -844,10 +894,41 @@ struct Direct : Input {
     bool IsCurrentOutput() """ + block(direct,'bool NoAudioProcessor::IsCurrentOutput(') + """
     void Feed(std::vector<int16_t>&& data, uint32_t session) """ + block(direct,'void NoAudioProcessor::Feed(') + """
 };
-enum { AS_EVENT_AUDIO_PROCESSOR_RUNNING=1, AS_EVENT_WAKE_WORD_RUNNING=2 };
+enum { AS_EVENT_AUDIO_PROCESSOR_RUNNING=1, AS_EVENT_WAKE_WORD_RUNNING=2,
+       DETECTION_RUNNING_EVENT=1, WAKENET_DETECTED=1 };
+struct Wake : Input {
+    Reader reader, *afe_iface_=&reader;
+    int event_group_=1, *afe_data_=&event_group_, bits=0;
+    std::mutex input_buffer_mutex_;
+    std::vector<int16_t> input_buffer_;
+    std::vector<std::string> wake_words_={"test"};
+    std::string last_detected_wake_word_;
+    int callbacks=0;
+    std::function<void(const std::string&)> wake_word_detected_callback_=
+        [this](const std::string& word){ assert(word=="test"); ++callbacks; };
+    struct {
+        size_t count=0;
+        void Store(const int16_t*,size_t n){count+=n;}
+        void ClearHistory(){count=0;}
+    } encoder_;
+    void xEventGroupSetBits(int,int b){bits|=b;}
+    void xEventGroupClearBits(int,int b){bits&=~b;}
+    int xEventGroupGetBits(int){return bits;}
+    void xEventGroupWaitBits(int,int,int,int,int){if(!bits) throw 1;}
+    std::string TakeDetectedWakeWord() """ + block(detector,'std::string TakeDetectedWakeWord(') + """
+    void Start() """ + block(wake,'void AfeWakeWord::Start(') + """
+    void Stop() """ + block(wake,'void AfeWakeWord::Stop(') + """
+    void StopLocked() """ + block(wake,'void AfeWakeWord::StopLocked(') + """
+    void Feed(const std::vector<int16_t>& data, uint32_t session) """ + block(wake,'void AfeWakeWord::Feed(') + """
+    void AudioDetectionTask() """ + block(wake,'void AfeWakeWord::AudioDetectionTask(') + """
+    void detect() {
+        reader.pending.push_back({reader.fed.data(),512,0});
+        try { AudioDetectionTask(); } catch (int) {}
+    }
+};
 template<class ProcessorType> struct Capture {
     ProcessorType* audio_processor_;
-    struct { void Feed(const std::vector<int16_t>&) {} } wake, *wake_word_=&wake;
+    Wake wake, *wake_word_=&wake;
     int value=11;
     std::function<void()> during_read;
     bool ReadAudioData(std::vector<int16_t>& data,int rate,int samples) {
@@ -856,8 +937,7 @@ template<class ProcessorType> struct Capture {
         if (during_read) during_read();
         return true;
     }
-    void read() {
-        int bits=AS_EVENT_AUDIO_PROCESSOR_RUNNING;
+    void read(int bits=AS_EVENT_AUDIO_PROCESSOR_RUNNING) {
         do { """ + capture + """ } while(false);
     }
 };
@@ -898,6 +978,34 @@ struct Queue {
 void check() {
     Processor afe;
     Direct direct;
+    Capture<Direct> mic{&direct};
+    auto& wake=mic.wake;
+    wake.Start();
+    mic.during_read=[&] { wake.Stop(); wake.Start(); };
+    mic.read(AS_EVENT_WAKE_WORD_RUNNING);
+    mic.during_read=nullptr;
+    mic.value=22;
+    mic.read(AS_EVENT_WAKE_WORD_RUNNING);
+    assert(wake.reader.fed.empty());
+    mic.read(AS_EVENT_WAKE_WORD_RUNNING);
+    assert(wake.reader.fed==std::vector<int16_t>(256,22));
+    for (bool restart : {false,true}) {
+        wake.Start();
+        wake.reader.during_fetch=[&] { wake.Stop(); if(restart) wake.Start(); };
+        wake.detect();
+        assert(!wake.encoder_.count && !wake.callbacks && wake.TakeDetectedWakeWord().empty());
+        assert(bool(wake.bits)==restart);
+    }
+    wake.reader.during_fetch=nullptr;
+    wake.detect();
+    assert(wake.callbacks==1 && wake.encoder_.count==256 && !wake.bits);
+    assert(wake.TakeDetectedWakeWord()=="test" && wake.TakeDetectedWakeWord().empty());
+    assert(wake.encoder_.count==256);  // pending clip is still available for the normal encoder path
+    wake.Start();
+    assert(!wake.encoder_.count);
+    wake.detect();
+    wake.Stop(); wake.Start();
+    assert(wake.callbacks==2 && wake.TakeDetectedWakeWord().empty());
     check_input(afe,afe.reader.fed);
     check_input(direct,direct.fed);
     for (int n : {160,256,320,480,512,800,960}) {
@@ -1001,6 +1109,7 @@ char* esp_srmodel_get_wake_words(srmodel_list_t*, char*) {
 }
 int bits=0, attempts=0, fail=0, contexts=0, configs=0, entered=0, exits=0;
 int xEventGroupCreate(){return 1;}
+int xEventGroupGetBits(int){return bits;}
 void xEventGroupSetBits(int, int b){bits|=b;}
 void xEventGroupClearBits(int, int b){bits&=~b;}
 void esp_ae_rate_cvt_reset(void*){}
@@ -1059,6 +1168,10 @@ struct Backend {
     void Stop(){bits=0; ++stops;}
 };
 struct AfeWakeWord: Backend {
+    std::mutex input_buffer_mutex_;
+    unsigned session_=0;
+    std::string last_detected_wake_word_;
+    struct { void ClearHistory(){} } encoder_;
     srmodel_list_t* models_=nullptr;
     bool owns_models_=false;
     std::vector<std::string> wake_words_;
@@ -1142,7 +1255,11 @@ void check(){
         enable(true);
         assert((bits & running) && attempts==1);
         assert(!wake || svc.wake.wake_words_.size()==1);
-        if (!wake) {
+        if (wake) {
+            int previous=svc.wake.stops;
+            svc.Stop();
+            assert(svc.wake.stops==previous+1);
+        } else {
             svc.voice_detected_=true;
             svc.audio_send_queue_.push_back(22);
             svc.timestamp_queue_.push_back(77);
@@ -1181,6 +1298,8 @@ def fixture():
     listening = states.split('case kDeviceStateListening:')[1].split('break;')[0]
     listening = listening[listening.index('if (play_popup_on_listening_'):listening.index('#ifdef')]
     assert 'ResetDecoder' not in speaking
+    mcp = (main / 'mcp_server.cc').read_text(encoding='utf-8')
+    integers = block(mcp, 'argument.type() == kPropertyTypeInteger && cJSON_IsNumber(value)')
     return (listening_fixture() + playback_fixture() + rate_fixture(audio)
             + encoder_fixture(audio) + wake_encoder_fixture(main) + voice_fixture(main, audio)
             + startup_fixture(main, audio)) + r'''
@@ -1194,6 +1313,28 @@ def fixture():
 #include <cstdint>
 #include <cstring>
 #include <string>
+
+#include <stdexcept>
+struct IntArgument {
+    int mode=0;
+    std::string name(){ return "mode"; }
+    template<class T> void set_value(T n){ mode=n; }
+};
+void check_mcp_integer() {
+    auto parse=[](double d,int i) {
+        IntArgument argument;
+        bool found=false;
+        struct { double valuedouble; int valueint; } number{d,i}, *value=&number;
+        ''' + integers + '''
+        assert(found);
+        return argument.mode;
+    };
+    assert(parse(19.0,19)==19 && parse(0,0)==0 && parse(22,22)==22);
+    for (double d : {-0.5,1.75,16.8,19.7,22.3,2147483648.}) {
+        try { parse(d,d>2147483647 ? 2147483647 : int(d)); assert(false); }
+        catch (const std::invalid_argument&) {}
+    }
+}
 
 struct Field { bool string; const char* valuestring; };
 struct Message { const Field* type; const Field* state; };
@@ -1291,6 +1432,7 @@ struct App {
 };
 int main() {
     startup::check();
+    check_mcp_integer();
     turns::check();
     for (int hz : {100,1000}) {
         turns::Mic mic{hz};
@@ -1408,4 +1550,4 @@ if __name__ == '__main__':
             flags = ['-std=c++20', '-pthread', str(src), '-o', str(exe)]
         subprocess.run([args.cxx, *flags], check=True, cwd=root)
         subprocess.run([exe], check=True, cwd=root, timeout=15)
-        print('PASS: microphone timeout units, stale reads across restarts, setup recording and automatic exit, connection ordering, bounded activation retries, manual stop and encoder isolation, AFE turn boundaries, late fetch and queue admission, S3 task group and AFE startup rollback/retry, manual release and wake transitions, AFE/Custom wake clip errors and recovery, invalid TTS state, coalesced and split TTS turns, final playback windows, stop/abort, decoder reset, sample-rate recovery, Opus encoder retry and bounded packet admission')
+        print('PASS: MCP integer validation, wake input and callback isolation, manual priority, microphone timeout units, stale reads across restarts, setup recording and automatic exit, connection ordering, bounded activation retries, manual stop and encoder isolation, AFE turn boundaries, late fetch and queue admission, S3 task group and AFE startup rollback/retry, manual release and wake transitions, AFE/Custom wake clip errors and recovery, invalid TTS state, coalesced and split TTS turns, final playback windows, stop/abort, decoder reset, sample-rate recovery, Opus encoder retry and bounded packet admission')
