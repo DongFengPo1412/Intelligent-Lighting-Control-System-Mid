@@ -17,7 +17,8 @@ WebsocketProtocol::WebsocketProtocol() {
 }
 
 WebsocketProtocol::~WebsocketProtocol() {
-    vEventGroupDelete(event_group_handle_);
+    ResetSocket();
+    if (event_group_handle_) vEventGroupDelete(event_group_handle_);
 }
 
 bool WebsocketProtocol::Start() {
@@ -72,15 +73,39 @@ bool WebsocketProtocol::SendText(const std::string& text) {
 }
 
 bool WebsocketProtocol::IsAudioChannelOpened() const {
-    return websocket_ != nullptr && websocket_->IsConnected() && !error_occurred_ && !IsTimeout();
+    auto attempt = attempt_.load();
+    if (!attempt) return false;
+    std::lock_guard<std::recursive_mutex> lock(attempt->mutex);
+    return attempt->active && attempt->opened && websocket_->IsConnected() &&
+           !error_occurred_ && !IsTimeout();
 }
 
 void WebsocketProtocol::CloseAudioChannel(bool send_goodbye) {
     (void)send_goodbye;  // Websocket doesn't need to send goodbye message
+    ResetSocket(true);
+}
+
+void WebsocketProtocol::ResetSocket(bool notify) {
+    auto attempt = attempt_.exchange(nullptr);
+    bool was_open = false;
+    if (attempt) {
+        std::lock_guard<std::recursive_mutex> lock(attempt->mutex);
+        was_open = attempt->active && attempt->opened;
+        attempt->active = false;
+    }
+    // Disconnect may synchronously call OnDisconnected or wait for a reader.
     websocket_.reset();
+    session_id_.clear();
+    last_incoming_time_ = {};
+    if (notify && was_open && on_audio_channel_closed_) on_audio_channel_closed_();
 }
 
 bool WebsocketProtocol::OpenAudioChannel() {
+    ResetSocket();
+    if (!event_group_handle_) return false;
+    xEventGroupClearBits(event_group_handle_, WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT);
+    server_sample_rate_ = 24000;
+    server_frame_duration_ = 60;
     Settings settings("websocket", false);
     std::string url = settings.GetString("url");
     std::string token = settings.GetString("token");
@@ -109,7 +134,11 @@ bool WebsocketProtocol::OpenAudioChannel() {
     websocket_->SetHeader("Device-Id", SystemInfo::GetMacAddress().c_str());
     websocket_->SetHeader("Client-Id", Board::GetInstance().GetUuid().c_str());
 
-    websocket_->OnData([this](const char* data, size_t len, bool binary) {
+    auto attempt = std::make_shared<Attempt>();
+    attempt_.store(attempt);
+    websocket_->OnData([this, attempt](const char* data, size_t len, bool binary) {
+        std::lock_guard<std::recursive_mutex> lock(attempt->mutex);
+        if (!attempt->active) return;
         if (binary) {
             if (on_incoming_audio_ != nullptr) {
                 if (version_ == 2) {
@@ -147,7 +176,7 @@ bool WebsocketProtocol::OpenAudioChannel() {
             }
         } else {
             // Parse JSON data
-            auto root = cJSON_Parse(data);
+            auto root = cJSON_ParseWithLength(data, len);
             auto type = cJSON_GetObjectItem(root, "type");
             if (cJSON_IsString(type)) {
                 if (strcmp(type->valuestring, "hello") == 0) {
@@ -158,14 +187,22 @@ bool WebsocketProtocol::OpenAudioChannel() {
                     }
                 }
             } else {
-                ESP_LOGE(TAG, "Missing message type, data: %s", data);
+                ESP_LOGE(TAG, "Missing message type");
             }
             cJSON_Delete(root);
         }
         last_incoming_time_ = std::chrono::steady_clock::now();
     });
 
-    websocket_->OnDisconnected([this]() {
+    websocket_->OnDisconnected([this, attempt]() {
+        std::lock_guard<std::recursive_mutex> lock(attempt->mutex);
+        if (!attempt->active) return;
+        attempt->active = false;
+        if (!attempt->opened) {
+            // Wake the waiter to fail immediately when the handshake is interrupted.
+            xEventGroupSetBits(event_group_handle_, WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT);
+            return;
+        }
         ESP_LOGI(TAG, "Websocket disconnected");
         if (on_audio_channel_closed_ != nullptr) {
             on_audio_channel_closed_();
@@ -175,6 +212,7 @@ bool WebsocketProtocol::OpenAudioChannel() {
     ESP_LOGI(TAG, "Connecting to websocket server: %s with version: %d", url.c_str(), version_);
     if (!websocket_->Connect(url.c_str())) {
         ESP_LOGE(TAG, "Failed to connect to websocket server, code=%d", websocket_->GetLastError());
+        ResetSocket();
         SetError(Lang::Strings::SERVER_NOT_CONNECTED);
         return false;
     }
@@ -182,22 +220,24 @@ bool WebsocketProtocol::OpenAudioChannel() {
     // Send hello message to describe the client
     auto message = GetHelloMessage();
     if (!SendText(message)) {
+        ResetSocket();
         return false;
     }
 
     // Wait for server hello
     EventBits_t bits = xEventGroupWaitBits(event_group_handle_, WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT, pdTRUE, pdFALSE, pdMS_TO_TICKS(10000));
-    if (!(bits & WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT)) {
-        ESP_LOGE(TAG, "Failed to receive server hello");
-        SetError(Lang::Strings::SERVER_TIMEOUT);
-        return false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(attempt->mutex);
+        if ((bits & WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT) && attempt->active && websocket_->IsConnected()) {
+            attempt->opened = true;
+            if (on_audio_channel_opened_) on_audio_channel_opened_();
+            return true;
+        }
     }
-
-    if (on_audio_channel_opened_ != nullptr) {
-        on_audio_channel_opened_();
-    }
-
-    return true;
+    ResetSocket();
+    ESP_LOGE(TAG, "Failed to receive server hello");
+    SetError(bits ? Lang::Strings::SERVER_NOT_CONNECTED : Lang::Strings::SERVER_TIMEOUT);
+    return false;
 }
 
 std::string WebsocketProtocol::GetHelloMessage() {
@@ -227,8 +267,8 @@ std::string WebsocketProtocol::GetHelloMessage() {
 
 void WebsocketProtocol::ParseServerHello(const cJSON* root) {
     auto transport = cJSON_GetObjectItem(root, "transport");
-    if (transport == nullptr || strcmp(transport->valuestring, "websocket") != 0) {
-        ESP_LOGE(TAG, "Unsupported transport: %s", transport->valuestring);
+    if (!cJSON_IsString(transport) || strcmp(transport->valuestring, "websocket") != 0) {
+        ESP_LOGE(TAG, "Unsupported transport");
         return;
     }
 

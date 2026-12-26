@@ -4,6 +4,9 @@
 
 #include "protocol.h"
 
+#include <atomic>
+#include <memory>
+#include <mutex>
 #include <web_socket.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
@@ -22,6 +25,16 @@ public:
     bool IsAudioChannelOpened() const override;
 
 private:
+    // Retained callbacks may outlive the socket. Invalidate their own attempt
+    // before destroying the socket or reusing the event group.
+    struct Attempt {
+        // Handlers can query IsAudioChannelOpened() synchronously.
+        std::recursive_mutex mutex;
+        bool active = true;
+        bool opened = false;
+    };
+    std::atomic<std::shared_ptr<Attempt>> attempt_;
+    void ResetSocket(bool notify = false);
     EventGroupHandle_t event_group_handle_;
     std::unique_ptr<WebSocket> websocket_;
     int version_ = 1;

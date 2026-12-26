@@ -213,6 +213,11 @@ void MqttProtocol::CloseAudioChannel(bool send_goodbye) {
 }
 
 bool MqttProtocol::OpenAudioChannel() {
+    // Retire a timed-out channel before the new hello changes session state.
+    {
+        std::lock_guard<std::mutex> lock(channel_mutex_);
+        udp_.reset();
+    }
     if (mqtt_ == nullptr || !mqtt_->IsConnected()) {
         ESP_LOGI(TAG, "MQTT is not connected, try to connect now");
         if (!StartMqttClient(true)) {
@@ -239,8 +244,13 @@ bool MqttProtocol::OpenAudioChannel() {
 
     std::lock_guard<std::mutex> lock(channel_mutex_);
     auto network = Board::GetInstance().GetNetwork();
-    udp_ = network->CreateUdp(2);
-    udp_->OnMessage([this](const std::string& data) {
+    auto udp = network->CreateUdp(2);
+    if (!udp) {
+        ESP_LOGE(TAG, "Failed to create UDP audio socket");
+        SetError(Lang::Strings::SERVER_NOT_CONNECTED);
+        return false;
+    }
+    udp->OnMessage([this](const std::string& data) {
         /*
          * UDP Encrypted OPUS Packet Format:
          * |type 1u|flags 1u|payload_len 2u|ssrc 4u|timestamp 4u|sequence 4u|
@@ -286,7 +296,12 @@ bool MqttProtocol::OpenAudioChannel() {
         last_incoming_time_ = std::chrono::steady_clock::now();
     });
 
-    udp_->Connect(udp_server_, udp_port_);
+    if (!udp->Connect(udp_server_, udp_port_)) {
+        ESP_LOGE(TAG, "Failed to connect UDP audio socket");
+        SetError(Lang::Strings::SERVER_NOT_CONNECTED);
+        return false;
+    }
+    udp_ = std::move(udp);
 
     if (on_audio_channel_opened_ != nullptr) {
         on_audio_channel_opened_();
