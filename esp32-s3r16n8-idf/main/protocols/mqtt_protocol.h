@@ -33,6 +33,7 @@ public:
     bool OpenAudioChannel() override;
     void CloseAudioChannel(bool send_goodbye = true) override;
     bool IsAudioChannelOpened() const override;
+    void CheckAudioChannel() override;
 
 private:
     // Alive flag for safe scheduled callbacks - set to false in destructor
@@ -42,6 +43,13 @@ private:
 
     std::string publish_topic_;
 
+    // MQTT may reconnect without restoring the previous UDP session.
+    std::shared_ptr<std::atomic<bool>> client_alive_;
+    std::atomic<unsigned> channel_generation_{0};
+    std::atomic<bool> interrupted_{false};
+    mutable std::mutex session_mutex_;
+    bool awaiting_hello_ = false;
+    bool replace_client_ = false;
     std::mutex channel_mutex_;
     std::unique_ptr<Mqtt> mqtt_;
     std::unique_ptr<Udp> udp_;

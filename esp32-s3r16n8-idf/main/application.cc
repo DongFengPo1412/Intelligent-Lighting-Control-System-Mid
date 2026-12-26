@@ -270,6 +270,7 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_CLOCK_TICK) {
             clock_ticks_++;
+            if (!activation_running_ && protocol_) protocol_->CheckAudioChannel();
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
         
@@ -321,7 +322,12 @@ void Application::HandleNetworkDisconnectedEvent() {
     auto state = GetDeviceState();
     if (state == kDeviceStateConnecting || state == kDeviceStateListening || state == kDeviceStateSpeaking) {
         ESP_LOGI(TAG, "Closing audio channel due to network disconnection");
-        protocol_->CloseAudioChannel();
+        if (state == kDeviceStateConnecting) {
+            // A queued open may not own a socket yet, so no close event is guaranteed.
+            ++channel_request_;
+            SetDeviceState(kDeviceStateIdle);
+        }
+        if (protocol_) protocol_->CloseAudioChannel();
     }
 
     // Update the status bar immediately to show the network state

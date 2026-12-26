@@ -22,7 +22,8 @@ MqttProtocol::MqttProtocol() {
                 ESP_LOGI(TAG, "Reconnecting to MQTT server");
                 auto alive = protocol->alive_;  // Capture alive flag
                 app.Schedule([protocol, alive]() {
-                    if (*alive) {
+                    if (*alive && Application::GetInstance().GetDeviceState() == kDeviceStateIdle &&
+                        (!protocol->mqtt_ || !protocol->mqtt_->IsConnected())) {
                         protocol->StartMqttClient(false);
                     }
                 });
@@ -38,6 +39,7 @@ MqttProtocol::~MqttProtocol() {
     
     // Mark as dead first to prevent any pending scheduled tasks from executing
     *alive_ = false;
+    if (client_alive_) *client_alive_ = false;
     
     if (reconnect_timer_ != nullptr) {
         esp_timer_stop(reconnect_timer_);
@@ -57,6 +59,7 @@ bool MqttProtocol::Start() {
 }
 
 bool MqttProtocol::StartMqttClient(bool report_error) {
+    if (client_alive_) *client_alive_ = false;
     if (mqtt_ != nullptr) {
         ESP_LOGW(TAG, "Mqtt client already started");
         mqtt_.reset();
@@ -80,9 +83,25 @@ bool MqttProtocol::StartMqttClient(bool report_error) {
 
     auto network = Board::GetInstance().GetNetwork();
     mqtt_ = network->CreateMqtt(0);
+    if (!mqtt_) return false;
+    auto client = client_alive_ = std::make_shared<std::atomic<bool>>(true);
     mqtt_->SetKeepAlive(keepalive_interval);
 
-    mqtt_->OnDisconnected([this]() {
+    mqtt_->OnDisconnected([this, client]() {
+        if (!*client) return;
+        {
+            std::lock_guard<std::mutex> lock(session_mutex_);
+            interrupted_ = true;
+            if (awaiting_hello_) {
+                awaiting_hello_ = false;
+                xEventGroupSetBits(event_group_handle_, MQTT_PROTOCOL_SERVER_HELLO_EVENT);
+            }
+        }
+        // The main task owns the socket. Automatic MQTT reconnection alone
+        // cannot make the old UDP stream usable again.
+        Application::GetInstance().Schedule([this, alive = alive_]() {
+            if (*alive && interrupted_ && udp_) CloseAudioChannel(false);
+        });
         if (on_disconnected_ != nullptr) {
             on_disconnected_();
         }
@@ -90,14 +109,17 @@ bool MqttProtocol::StartMqttClient(bool report_error) {
         esp_timer_start_once(reconnect_timer_, MQTT_RECONNECT_INTERVAL_MS * 1000);
     });
 
-    mqtt_->OnConnected([this]() {
+    mqtt_->OnConnected([this, client]() {
+        if (!*client) return;
         if (on_connected_ != nullptr) {
             on_connected_();
         }
         esp_timer_stop(reconnect_timer_);
     });
 
-    mqtt_->OnMessage([this](const std::string& topic, const std::string& payload) {
+    mqtt_->OnMessage([this, client](const std::string& topic, const std::string& payload) {
+        if (!*client) return;
+        const unsigned generation = channel_generation_;
         cJSON* root = cJSON_Parse(payload.c_str());
         if (root == nullptr) {
             ESP_LOGE(TAG, "Failed to parse json message %s", payload.c_str());
@@ -111,24 +133,23 @@ bool MqttProtocol::StartMqttClient(bool report_error) {
         }
 
         if (strcmp(type->valuestring, "hello") == 0) {
-            ParseServerHello(root);
+            std::lock_guard<std::mutex> lock(session_mutex_);
+            if (*client && generation == channel_generation_ && awaiting_hello_) ParseServerHello(root);
         } else if (strcmp(type->valuestring, "goodbye") == 0) {
-            auto session_id = cJSON_GetObjectItem(root, "session_id");
-            ESP_LOGI(TAG, "Received goodbye message, session_id: %s", session_id ? session_id->valuestring : "null");
-            if (session_id == nullptr || session_id_ == session_id->valuestring) {
-                auto alive = alive_;  // Capture alive flag
-                Application::GetInstance().Schedule([this, alive]() {
-                    if (*alive) {
-                        // Server initiated goodbye, don't send goodbye back to avoid ping-pong
-                        CloseAudioChannel(false);
-                    }
+            auto id = cJSON_GetObjectItem(root, "session_id");
+            if (!id || cJSON_IsString(id)) {
+                Application::GetInstance().Schedule([this, alive = alive_, generation,
+                        has_id = id != nullptr, session = std::string(id ? id->valuestring : "")]() {
+                    if (*alive && generation == channel_generation_ && udp_ &&
+                        (!has_id || session == session_id_)) CloseAudioChannel(false);
                 });
             }
         } else if (on_incoming_json_ != nullptr) {
             on_incoming_json_(root);
         }
         cJSON_Delete(root);
-        last_incoming_time_ = std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> lock(session_mutex_);
+        if (*client && generation == channel_generation_) last_incoming_time_ = std::chrono::steady_clock::now();
     });
 
     ESP_LOGI(TAG, "Connecting to endpoint %s", endpoint.c_str());
@@ -147,12 +168,13 @@ bool MqttProtocol::StartMqttClient(bool report_error) {
         return false;
     }
 
+    replace_client_ = false;
     ESP_LOGI(TAG, "Connected to endpoint");
     return true;
 }
 
 bool MqttProtocol::SendText(const std::string& text) {
-    if (publish_topic_.empty()) {
+    if (!mqtt_ || publish_topic_.empty()) {
         return false;
     }
     if (!mqtt_->Publish(publish_topic_, text)) {
@@ -165,7 +187,7 @@ bool MqttProtocol::SendText(const std::string& text) {
 
 bool MqttProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
     std::lock_guard<std::mutex> lock(channel_mutex_);
-    if (udp_ == nullptr) {
+    if (!udp_ || interrupted_) {
         return false;
     }
 
@@ -192,6 +214,8 @@ bool MqttProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
 void MqttProtocol::CloseAudioChannel(bool send_goodbye) {
     {
         std::lock_guard<std::mutex> lock(channel_mutex_);
+        // Wi-Fi loss can follow a control disconnect before Idle is processed.
+        if (!udp_) return;
         udp_.reset();
     }
 
@@ -199,7 +223,7 @@ void MqttProtocol::CloseAudioChannel(bool send_goodbye) {
 
     // Only send goodbye when client initiates the close
     // Don't send if server already sent goodbye (to avoid ping-pong)
-    if (send_goodbye) {
+    if (send_goodbye && !interrupted_ && mqtt_ && mqtt_->IsConnected()) {
         std::string message = "{";
         message += "\"session_id\":\"" + session_id_ + "\",";
         message += "\"type\":\"goodbye\"";
@@ -218,7 +242,7 @@ bool MqttProtocol::OpenAudioChannel() {
         std::lock_guard<std::mutex> lock(channel_mutex_);
         udp_.reset();
     }
-    if (mqtt_ == nullptr || !mqtt_->IsConnected()) {
+    if (replace_client_ || !mqtt_ || !mqtt_->IsConnected()) {
         ESP_LOGI(TAG, "MQTT is not connected, try to connect now");
         if (!StartMqttClient(true)) {
             return false;
@@ -226,18 +250,40 @@ bool MqttProtocol::OpenAudioChannel() {
     }
 
     error_occurred_ = false;
-    session_id_ = "";
-    xEventGroupClearBits(event_group_handle_, MQTT_PROTOCOL_SERVER_HELLO_EVENT);
-
-    auto message = GetHelloMessage();
-    if (!SendText(message)) {
+    {
+        std::lock_guard<std::mutex> lock(session_mutex_);
+        ++channel_generation_;
+        interrupted_ = false;
+        session_id_.clear();
+        server_sample_rate_ = 24000;
+        server_frame_duration_ = 60;
+        xEventGroupClearBits(event_group_handle_, MQTT_PROTOCOL_SERVER_HELLO_EVENT);
+        awaiting_hello_ = true;
+    }
+    if (!SendText(GetHelloMessage())) {
+        std::lock_guard<std::mutex> lock(session_mutex_);
+        awaiting_hello_ = false;
+        replace_client_ = true;
         return false;
     }
 
-    // 等待服务器响应
-    EventBits_t bits = xEventGroupWaitBits(event_group_handle_, MQTT_PROTOCOL_SERVER_HELLO_EVENT, pdTRUE, pdFALSE, pdMS_TO_TICKS(10000));
-    if (!(bits & MQTT_PROTOCOL_SERVER_HELLO_EVENT)) {
-        ESP_LOGE(TAG, "Failed to receive server hello");
+    auto bits = xEventGroupWaitBits(event_group_handle_, MQTT_PROTOCOL_SERVER_HELLO_EVENT,
+                                    pdTRUE, pdFALSE, pdMS_TO_TICKS(10000));
+    bool hello_received;
+    {
+        std::lock_guard<std::mutex> lock(session_mutex_);
+        // A wakeup without a parsed reply cannot complete this handshake.
+        hello_received = (bits & MQTT_PROTOCOL_SERVER_HELLO_EVENT) && !awaiting_hello_;
+        awaiting_hello_ = false;
+    }
+    if (interrupted_ || !mqtt_->IsConnected()) {
+        replace_client_ = true;
+        SetError(Lang::Strings::SERVER_NOT_CONNECTED);
+        return false;
+    }
+    if (!hello_received) {
+        // A hello carries no request ID. Retire this MQTT client before retry.
+        replace_client_ = true;
         SetError(Lang::Strings::SERVER_TIMEOUT);
         return false;
     }
@@ -293,10 +339,11 @@ bool MqttProtocol::OpenAudioChannel() {
             on_incoming_audio_(std::move(packet));
         }
         remote_sequence_ = sequence;
+        std::lock_guard<std::mutex> lock(session_mutex_);
         last_incoming_time_ = std::chrono::steady_clock::now();
     });
 
-    if (!udp->Connect(udp_server_, udp_port_)) {
+    if (!udp->Connect(udp_server_, udp_port_) || interrupted_ || !mqtt_->IsConnected()) {
         ESP_LOGE(TAG, "Failed to connect UDP audio socket");
         SetError(Lang::Strings::SERVER_NOT_CONNECTED);
         return false;
@@ -377,6 +424,8 @@ void MqttProtocol::ParseServerHello(const cJSON* root) {
     mbedtls_aes_setkey_enc(&aes_ctx_, (const unsigned char*)DecodeHexString(key).c_str(), 128);
     local_sequence_ = 0;
     remote_sequence_ = 0;
+    awaiting_hello_ = false;
+    last_incoming_time_ = std::chrono::steady_clock::now();
     xEventGroupSetBits(event_group_handle_, MQTT_PROTOCOL_SERVER_HELLO_EVENT);
 }
 
@@ -400,5 +449,10 @@ std::string MqttProtocol::DecodeHexString(const std::string& hex_string) {
 }
 
 bool MqttProtocol::IsAudioChannelOpened() const {
-    return udp_ != nullptr && !error_occurred_ && !IsTimeout();
+    std::lock_guard<std::mutex> lock(session_mutex_);
+    return udp_ && !interrupted_ && mqtt_ && mqtt_->IsConnected() && !error_occurred_ && !IsTimeout();
+}
+
+void MqttProtocol::CheckAudioChannel() {
+    if (udp_ && !IsAudioChannelOpened()) CloseAudioChannel(false);
 }

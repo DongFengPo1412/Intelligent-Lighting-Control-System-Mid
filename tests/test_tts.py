@@ -608,6 +608,7 @@ enum class PowerSaveLevel { PERFORMANCE, LOW_POWER };
 struct Board {
     static Board& GetInstance() { static Board board; return board; }
     Board* GetDisplay() { return this; }
+    void UpdateStatusBar(bool) {}
     std::string message;
     void SetChatMessage(const char*, const char* text) { message=text; }
     void SetPowerSaveLevel(PowerSaveLevel) {}
@@ -622,7 +623,7 @@ struct Protocol {
     bool open=false, succeed=true;
     int opens=0, stops=0, detected=0;
     std::function<void()> during_open, before_stop, on_close;
-    void CloseAudioChannel() { open=false; if (on_close) on_close(); }
+    void CloseAudioChannel() { if (!open) return; open=false; if (on_close) on_close(); }
     bool IsAudioChannelOpened() { return open; }
     bool OpenAudioChannel() {
         ++opens;
@@ -696,7 +697,7 @@ struct App {
         network_connected_=up;
         event_group_|=up ? MAIN_EVENT_NETWORK_CONNECTED : MAIN_EVENT_NETWORK_DISCONNECTED;
     }
-    void HandleNetworkDisconnectedEvent() {}
+    void HandleNetworkDisconnectedEvent() ''' + block(app, 'void Application::HandleNetworkDisconnectedEvent()') + r'''
     void HandleNetworkConnectedEvent() {}
     void HandleActivationDoneEvent() {}
     void HandleStateChangedEvent() {
@@ -737,6 +738,20 @@ struct App {
     ) + r'''
 };
 void check() {
+    // A Wi-Fi loss before the queued open cannot rely on a socket close callback.
+    App pending;
+    pending.installCloseHandler();
+    pending.event_group_|=App::MAIN_EVENT_TOGGLE_CHAT;
+    pending.batch();
+    assert(pending.state==kDeviceStateConnecting && !pending.channel.opens);
+    pending.network(false);
+    pending.batch(); pending.drain();
+    assert(pending.state==kDeviceStateIdle && pending.audio_service_.enabled && !pending.channel.opens);
+    pending.network(true);
+    pending.event_group_|=App::MAIN_EVENT_WAKE_WORD_DETECTED;
+    pending.batch(); pending.drain();
+    assert(pending.state==kDeviceStateListening && pending.channel.opens==1);
+
     // MQTT can receive the tool request without an audio channel. With a channel,
     // its queued close can run after the next listening request.
     for (bool opened : {false,true}) {

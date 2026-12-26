@@ -13,6 +13,8 @@ def fixture():
     ws = (protocols / 'websocket_protocol.cc').read_text(encoding='utf-8')
     header = (protocols / 'websocket_protocol.h').read_text(encoding='utf-8')
     mqtt = (protocols / 'mqtt_protocol.cc').read_text(encoding='utf-8')
+    mqtt_header = (protocols / 'mqtt_protocol.h').read_text(encoding='utf-8')
+    protocol = (protocols / 'protocol.cc').read_text(encoding='utf-8')
     app = (main / 'application.cc').read_text(encoding='utf-8')
 
     # Test real open/close logic. No codec, JSON parser, packet processing or
@@ -23,6 +25,7 @@ def fixture():
 #include <atomic>
 #include <cassert>
 #include <functional>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -32,6 +35,19 @@ def fixture():
 #define ESP_LOGE(...)
 #define ESP_LOGW(...)
 #define MQTT_PROTOCOL_SERVER_HELLO_EVENT 1
+#define MQTT_RECONNECT_INTERVAL_MS 60000
+void esp_timer_start_once(int,int) {}
+void esp_timer_stop(int) {}
+struct Application {
+    static Application& GetInstance(){ static Application a; return a; }
+    std::deque<std::function<void()>> tasks;
+    void Schedule(std::function<void()> f) { tasks.push_back(f); }
+    void drain() {
+        while (!tasks.empty()) {
+            auto f=tasks.front(); tasks.pop_front(); f();
+        }
+    }
+};
 #define WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT 1
 #define pdTRUE true
 #define pdFALSE false
@@ -50,12 +66,12 @@ int xEventGroupWaitBits(int& event,int bit,bool clear,bool,int) {
     return result;
 }
 namespace Lang::Strings {
-constexpr auto SERVER_TIMEOUT="timeout", SERVER_NOT_CONNECTED="failed", SERVER_ERROR="send";
+constexpr auto SERVER_NOT_FOUND="missing", SERVER_TIMEOUT="timeout", SERVER_NOT_CONNECTED="failed", SERVER_ERROR="send";
 }
 struct Settings {
     Settings(const char*, bool) {}
-    std::string GetString(const char*) { return ""; }
-    int GetInt(const char*) { return 1; }
+    std::string GetString(const char* key) { return key; }
+    int GetInt(const char*, int fallback=1) { return fallback; }
 };
 namespace SystemInfo { std::string GetMacAddress(){ return ""; } }
 struct Udp {
@@ -63,10 +79,27 @@ struct Udp {
     static inline bool connect_ok=false;
     Udp() { ++live; }
     ~Udp() { --live; }
-    bool Connect(const std::string&, int) { return connect_ok; }
+    static inline std::function<void()> during_connect;
+    bool Connect(const std::string&, int) { if(during_connect) during_connect(); return connect_ok; }
     template<class T> void OnMessage(T) {}
 };
-struct Mqtt { bool IsConnected() { return true; } };
+struct Mqtt {
+    static inline Mqtt* current=nullptr;
+    bool online=false;
+    std::function<void()> connected, disconnected;
+    std::function<void(const std::string&, const std::string&)> message;
+    void OnConnected(decltype(connected) fn){ connected=fn; }
+    void OnDisconnected(decltype(disconnected) fn){ disconnected=fn; }
+    void OnMessage(decltype(message) fn){ message=fn; }
+    void SetKeepAlive(int) {}
+    bool IsConnected() { return online; }
+    bool Publish(const std::string&, const std::string&) { return online; }
+    bool Connect(const std::string&,int,const std::string&,const std::string&,const std::string&) {
+        current=this; recover(); return true;
+    }
+    void drop() { online=false; disconnected(); }
+    void recover() { online=true; connected(); }
+};
 struct Callbacks {
     std::function<void(const char*,size_t,bool)> data;
     std::function<void()> disconnect;
@@ -89,6 +122,7 @@ struct Board {
     Board* GetNetwork() { return this; }
     std::string GetUuid() { return ""; }
     bool no_udp=false;
+    auto CreateMqtt(int) { return std::make_unique<Mqtt>(); }
     auto CreateUdp(int) { return no_udp ? nullptr : std::make_unique<Udp>(); }
     auto CreateWebSocket(int) { return std::make_unique<WebSocket>(); }
 };
@@ -97,11 +131,18 @@ struct cJSON { const char* valuestring; int valueint; };
 cJSON* cJSON_ParseWithLength(const char* s,size_t) {
     static cJSON root; root.valuestring=s; return &root;
 }
-const cJSON* cJSON_GetObjectItem(const cJSON* obj, std::string key) {
+cJSON* cJSON_Parse(const char* s) { return cJSON_ParseWithLength(s,0); }
+cJSON* cJSON_GetObjectItem(const cJSON* obj, std::string key) {
     static cJSON hello{"hello"}, transport{"websocket"}, message{"tts"};
+    static cJSON bye{"goodbye"}, session{};
+    if (obj->valuestring[0]=='-') {
+        if (key=="type") return &bye;
+        if (key=="session_id" && obj->valuestring[1]) { session.valuestring=obj->valuestring+1; return &session; }
+        return nullptr;
+    }
     if (key=="type") return obj->valuestring[0]=='!' ? &message : &hello;
     if (key=="transport") return &transport;
-    if (key=="session_id") return obj;
+    if (key=="session_id") return const_cast<cJSON*>(obj);
     return nullptr;
 }
 bool cJSON_IsObject(const cJSON*) { return false; }
@@ -115,25 +156,34 @@ struct Protocol {
     std::chrono::steady_clock::time_point last_incoming_time_;
     std::function<void()> on_audio_channel_opened_,on_audio_channel_closed_;
     std::function<void(const cJSON*)> on_incoming_json_;
-    bool IsTimeout() const { return false; }
+    std::function<void()> on_connected_, on_disconnected_;
+    bool IsTimeout() const ''' + block(protocol, 'bool Protocol::IsTimeout') + r'''
     void SetError(const std::string&) { error_occurred_=true; }
     virtual bool OpenAudioChannel()=0;
     virtual bool IsAudioChannelOpened() const=0;
 };
 struct MqttProtocol:Protocol {
-    Mqtt client;
-    Mqtt* mqtt_=&client;
-    int event_group_handle_=2,udp_port_=0;
-    std::string udp_server_;
-    std::mutex channel_mutex_;
-    std::unique_ptr<Udp> udp_;
-    bool StartMqttClient(bool) { return true; }
-    std::string GetHelloMessage() { return ""; }
-    bool SendText(const std::string&) { event_group_handle_|=1; return true; }
+    int event_group_handle_=2, reconnect_timer_=0;
+    std::string publish_topic_, udp_server_;
+    int udp_port_=0;
+    std::shared_ptr<std::atomic<bool>> alive_=std::make_shared<std::atomic<bool>>(true);
+    ''' + mqtt_header[mqtt_header.index('std::shared_ptr<std::atomic<bool>> client_alive_'):
+                      mqtt_header.index('mbedtls_aes_context')] + r'''
+    std::string GetHelloMessage() { return "hello"; }
+    void ParseServerHello(const cJSON* root) {
+        session_id_=root->valuestring;
+        awaiting_hello_=false;
+        last_incoming_time_=std::chrono::steady_clock::now();
+        xEventGroupSetBits(event_group_handle_, MQTT_PROTOCOL_SERVER_HELLO_EVENT);
+    }
+    bool StartMqttClient(bool report_error) ''' + block(mqtt, 'bool MqttProtocol::StartMqttClient') + r'''
+    bool SendText(const std::string& text) ''' + block(mqtt, 'bool MqttProtocol::SendText') + r'''
     bool OpenAudioChannel() override ''' + udp.replace(packet, '{}') + r'''
+    void CloseAudioChannel(bool send_goodbye=true) ''' + block(mqtt, 'void MqttProtocol::CloseAudioChannel') + r'''
     bool IsAudioChannelOpened() const override ''' + block(mqtt, 'bool MqttProtocol::IsAudioChannelOpened') + r'''
+    void CheckAudioChannel() ''' + block(mqtt, 'void MqttProtocol::CheckAudioChannel') + r'''
 };
-struct Application {
+struct App {
     Protocol* protocol_;
     unsigned channel_request_=1;
     bool manual_listening_requested_=true;
@@ -158,17 +208,87 @@ int main() {
     MqttProtocol mqtt;
     int opened=0;
     mqtt.on_audio_channel_opened_=[&] { ++opened; };
-    Application app{&mqtt};
+    App app{&mqtt};
+    auto& queue=Application::GetInstance();
+    int retired=0;
+    mqtt.on_audio_channel_closed_=[&]{ ++retired; };
+    auto hello=[] { Mqtt::current->message("", "a"); };
+    during_wait=hello;
     for (bool missing : {true,false}) {
         Board::GetInstance().no_udp=missing;
-        app.state=Application::kDeviceStateConnecting;
+        app.state=App::kDeviceStateConnecting;
         assert(!app.EnsureAudioChannel(1,true));
         assert(!mqtt.IsAudioChannelOpened() && !opened && !Udp::live);
-        assert(app.state==Application::kDeviceStateIdle);
+        assert(app.state==App::kDeviceStateIdle);
     }
     Udp::connect_ok=true;
-    app.state=Application::kDeviceStateConnecting;
+    app.state=App::kDeviceStateConnecting;
     assert(app.EnsureAudioChannel(1,true) && opened==1 && Udp::live==1);
+
+    Mqtt::current->drop();
+    assert(!mqtt.IsAudioChannelOpened());
+    Mqtt::current->recover();
+    assert(!mqtt.IsAudioChannelOpened());
+    queue.Schedule([&] { mqtt.CloseAudioChannel(); });  // Wi-Fi loss follows MQTT loss
+    queue.drain();
+    assert(retired==1 && !Udp::live);
+
+    // Disconnect after hello, including while UDP is being connected.
+    during_wait=[] { Mqtt::current->drop(); };
+    assert(!mqtt.OpenAudioChannel() && !Udp::live && opened==1);
+    during_wait=[&]{ hello(); Mqtt::current->drop(); Mqtt::current->recover(); };
+    assert(!mqtt.OpenAudioChannel() && !Udp::live && opened==1);
+    during_wait=hello;
+    Udp::during_connect=[] { Mqtt::current->drop(); };
+    assert(!mqtt.OpenAudioChannel() && !Udp::live && opened==1);
+    Udp::during_connect={};
+    assert(mqtt.OpenAudioChannel());
+    queue.drain();
+    assert(mqtt.IsAudioChannelOpened() && opened==2 && retired==1);
+    mqtt.last_incoming_time_-=std::chrono::seconds(121);
+    mqtt.CheckAudioChannel();
+    mqtt.CheckAudioChannel();
+    assert(!mqtt.IsAudioChannelOpened() && !Udp::live && retired==2);
+
+    // A queued close belongs to the old channel, even without a session ID.
+    assert(mqtt.OpenAudioChannel());
+    for (auto bye : {"-a", "-"}) {
+        queue.Schedule([&]{ assert(mqtt.OpenAudioChannel()); });
+        Mqtt::current->message("",bye);
+        queue.drain();
+        assert(mqtt.IsAudioChannelOpened() && retired==2);
+    }
+    Mqtt::current->message("", "-other");
+    queue.drain();
+    assert(mqtt.IsAudioChannelOpened());
+    Mqtt::current->message("", "-a");
+    Mqtt::current->message("", "-a");
+    queue.drain();
+    assert(!Udp::live && retired==3);
+
+    // A timed-out client's callbacks cannot complete another client's wait.
+    during_wait={};
+    assert(!mqtt.OpenAudioChannel());
+    auto stale=*Mqtt::current;
+    during_wait=[&]{ stale.message("", "old"); };
+    assert(!mqtt.OpenAudioChannel() && mqtt.session_id_.empty());
+    during_wait=[&]{ xEventGroupSetBits(mqtt.event_group_handle_, MQTT_PROTOCOL_SERVER_HELLO_EVENT); };
+    assert(!mqtt.OpenAudioChannel() && !Udp::live);
+    during_wait=[&]{ stale.drop(); Mqtt::current->message("", "new"); stale.message("", "old"); };
+    assert(mqtt.OpenAudioChannel());
+    Mqtt::current->message("", "duplicate");
+    queue.drain();
+    assert(mqtt.IsAudioChannelOpened() && mqtt.session_id_=="new");
+    Mqtt::current->message("", "-");
+    queue.drain();
+    assert(!Udp::live && retired==4);
+    during_wait=hello;
+    assert(mqtt.OpenAudioChannel());
+    Mqtt::current->drop();
+    mqtt.CloseAudioChannel();  // Wi-Fi loss handled before the queued MQTT close
+    queue.drain();
+    assert(!Udp::live && retired==5);
+    during_wait={};
 
     Callbacks old;
     {
@@ -226,4 +346,4 @@ if __name__ == '__main__':
             flags = ['-std=c++20', '-pthread', str(src), '-o', str(exe)]
         subprocess.run([compiler, *flags], check=True, cwd=root)
         subprocess.run([exe], check=True, cwd=root, timeout=15)
-        print('PASS: UDP creation and connection, WebSocket cleanup, retries and callback lifetime')
+        print('PASS: UDP readiness, MQTT disconnects, expiry and retries, deferred closes, WebSocket callback lifetime')
