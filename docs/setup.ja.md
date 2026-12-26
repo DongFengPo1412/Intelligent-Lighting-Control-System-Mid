@@ -4,7 +4,7 @@
 
 [構成](#structure) · [ハードウェア](#hardware) · [WROOM](#wroom) · [S3](#s3) · [Jetson](#jetson) · [操作確認](#operation) · [問題の切分け](#troubleshooting)
 
-WebAssembly のテスト 34 件、TTS の処理順序の回帰テスト、WROOM ファームウェアのビルド、S3 のソースファイル 6 本のコンパイルを実施しました。
+WebAssembly のテスト 34 件、TTS の処理順序とウェイクワード音声のエンコード失敗からの復旧テスト、WROOM ファームウェアのビルド、S3 のソースファイル 8 本のコンパイルを実施しました。
 
 <a id="structure"></a>
 

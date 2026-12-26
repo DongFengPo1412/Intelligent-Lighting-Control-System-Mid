@@ -165,7 +165,7 @@ S3 UART1、WROOM Serial1和Jetson Serial2使用115200 8N1；模式帧为十进�
 
 ## 验证范围、已知问题与待办
 
-验证包括 34 组 WebAssembly 测试、TTS 时序回归、WROOM 固件构建及 S3 的 6 个源文件编译。
+验证包括 34 组 WebAssembly 测试、TTS 时序与唤醒片段异常恢复测试、WROOM 固件构建及 S3 的 8 个源文件编译。
 
 | 项目 | 当前实现或限制 | 验证边界 |
 | :--- | :--- | :--- |

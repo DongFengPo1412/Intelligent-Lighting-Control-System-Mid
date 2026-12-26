@@ -165,7 +165,7 @@ With one-digit beat and bands 0–15, valid spectrum text occupies roughly 36–
 
 ## Validation scope, known issues, and further work
 
-Verification includes 34 WebAssembly checks, a TTS sequencing test, a WROOM firmware build and compilation of six S3 source files.
+Verification includes 34 WebAssembly checks, TTS sequencing and wake clip recovery tests, a WROOM firmware build and compilation of eight S3 source files.
 
 | Area | Current implementation or limit | Validation boundary |
 | :--- | :--- | :--- |

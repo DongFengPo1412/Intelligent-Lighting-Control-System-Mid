@@ -284,6 +284,143 @@ void check_encoder() {
 '''
 
 
+def wake_encoder_fixture(main):
+    '''Run both wake detectors with a host thread and a fault-injected Opus SDK.'''
+    folder = main / 'audio/wake_words'
+    encoder = (folder / 'wake_word_encoder.h').read_text(encoding='utf-8')
+    wrappers = ''
+    for name, filename in [('AfeWakeWord', 'afe_wake_word'), ('CustomWakeWord', 'custom_wake_word')]:
+        source = (folder / (filename + '.cc')).read_text(encoding='utf-8')
+        header = (folder / (filename + '.h')).read_text(encoding='utf-8')
+        member = next(line for line in header.splitlines() if 'WakeWordEncoder encoder_' in line)
+        wrappers += f'''
+struct {name} {{
+    {member.strip()}
+    void EncodeWakeWordData() {block(source, 'void ' + name + '::EncodeWakeWordData()')}
+    bool GetWakeWordOpus(std::vector<uint8_t>& opus) {block(source, 'bool ' + name + '::GetWakeWordOpus(')}
+}};
+'''
+    return r'''
+#include <condition_variable>
+#include <thread>
+namespace wake {
+#define ESP_LOGE(...)
+#define AS_OPUS_ENC_CONFIG() 1
+using esp_opus_enc_config_t = int;
+enum { OPUS_FRAME_DURATION_MS = 60, pdPASS = 1, pdTRUE = 1, portMAX_DELAY = -1, MALLOC_CAP_SPIRAM = 2 };
+struct esp_audio_enc_in_frame_t { uint8_t* buffer; uint32_t len; };
+struct esp_audio_enc_out_frame_t { uint8_t* buffer; uint32_t len, encoded_bytes; };
+enum Fault { ok, task_error, null_task, no_codec, null_codec, partial_open, query_error,
+             zero_frame, odd_frame, wrong_frame, no_capacity, large_capacity, process_error,
+             empty_packet, oversized_packet };
+Fault fault;
+int starts, closes, calls, stacks;
+struct Stop {};
+struct Worker {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool ready = false, stop = false;
+    std::thread thread;
+};
+using TaskHandle_t = Worker*;
+thread_local Worker* current;
+int xTaskCreateWithCaps(void (*run)(void*), const char*, int stack, void* arg, int, Worker** task, int caps) {
+    assert(caps == MALLOC_CAP_SPIRAM && stack == stacks);
+    if (fault == task_error) { *task = reinterpret_cast<Worker*>(1); return -1; }
+    if (fault == null_task) return pdPASS;
+    ++starts;
+    *task = new Worker;
+    (*task)->thread = std::thread([=, worker=*task] {
+        current = worker;
+        try { run(arg); } catch (const Stop&) {}
+    });
+    return pdPASS;
+}
+int ulTaskNotifyTake(int, int) {
+    std::unique_lock<std::mutex> lock(current->mutex);
+    current->cv.wait(lock, [] { return current->stop || current->ready; });
+    if (current->stop) throw Stop{};
+    current->ready = false;
+    return 1;
+}
+void xTaskNotifyGive(Worker* task) {
+    std::lock_guard<std::mutex> lock(task->mutex);
+    task->ready = true;
+    task->cv.notify_one();
+}
+void vTaskDeleteWithCaps(Worker* worker) {
+    {
+        std::lock_guard<std::mutex> lock(worker->mutex);
+        worker->stop = true;
+        worker->cv.notify_one();
+    }
+    worker->thread.join();
+    delete worker;
+}
+int esp_opus_enc_open(int*, size_t, void** handle) {
+    if (fault == no_codec) return -1;
+    if (fault != null_codec) *handle = current;
+    return fault == partial_open ? -1 : 0;
+}
+void esp_opus_enc_close(void* handle) { assert(handle == current); ++closes; }
+int esp_opus_enc_get_frame_size(void*, int* n, int* cap) {
+    *n = fault == zero_frame ? 0 : fault == odd_frame ? 1919 : fault == wrong_frame ? 960 : 1920;
+    *cap = fault == no_capacity ? 0 : fault == large_capacity ? 65536 : 512;
+    return fault == query_error ? -1 : 0;
+}
+int esp_opus_enc_process(void*, esp_audio_enc_in_frame_t* in, esp_audio_enc_out_frame_t* out) {
+    assert(in->len == 1920 && out->len == 512);
+    ++calls;
+    out->buffer[0] = static_cast<uint8_t>(*reinterpret_cast<int16_t*>(in->buffer));
+    out->encoded_bytes = fault == empty_packet ? 0 : fault == oversized_packet ? 513 : 1;
+    return fault == process_error ? -1 : 0;
+}
+class WakeWordEncoder ''' + block(encoder, 'class WakeWordEncoder') + ';' + wrappers + r'''
+template<class Detector> void check(int expected_stack) {
+    stacks = expected_stack;
+    for (int failure = task_error; failure <= oversized_packet; ++failure) {
+        Detector detector;
+        fault = static_cast<Fault>(failure);
+        starts = closes = calls = 0;
+        std::vector<int16_t> pcm(960, 9);
+        std::vector<uint8_t> packet{42};
+        detector.encoder_.Store(pcm.data(), pcm.size());
+        detector.EncodeWakeWordData();
+        assert(!detector.GetWakeWordOpus(packet) && packet.empty());
+        assert(closes == (failure >= partial_open) && calls == (failure >= process_error));
+        // Resume on the same detector with a new clip spanning two chunks.
+        fault = ok;
+        pcm.assign(960, 5);
+        detector.encoder_.Store(pcm.data(), 512);
+        detector.encoder_.Store(pcm.data(), 448);
+        detector.EncodeWakeWordData();
+        assert(detector.GetWakeWordOpus(packet) && packet.size() == 1 && packet[0] == 5);
+        assert(!detector.GetWakeWordOpus(packet) && packet.empty());
+        assert(starts == 1 && closes == 1 + (failure >= partial_open));
+        // Cancel the connection before drain, then start a fresh clip.
+        detector.encoder_.Store(pcm.data(), pcm.size());
+        detector.EncodeWakeWordData();
+        pcm.assign(1921, 7);
+        detector.encoder_.Store(pcm.data(), pcm.size());
+        detector.EncodeWakeWordData();
+        for (int i = 0; i < 2; ++i) assert(detector.GetWakeWordOpus(packet) && packet[0] == 7);
+        assert(!detector.GetWakeWordOpus(packet));
+        detector.EncodeWakeWordData();
+        assert(!detector.GetWakeWordOpus(packet) && starts == 1);
+        detector.encoder_.Store(pcm.data(), 959);
+        detector.EncodeWakeWordData();
+        assert(!detector.GetWakeWordOpus(packet));
+        // Abandon the last turn. Teardown must join a pending worker safely.
+        detector.encoder_.Store(pcm.data(), 960);
+        detector.EncodeWakeWordData();
+    }
+}
+#undef ESP_LOGE
+#undef AS_OPUS_ENC_CONFIG
+}
+'''
+
+
 def listening_fixture():
     """Exercise the firmware event handlers with a delayed audio transport."""
     main = Path(__file__).resolve().parents[1] / 'esp32-s3r16n8-idf/main'
@@ -454,7 +591,8 @@ def fixture():
     listening = states.split('case kDeviceStateListening:')[1].split('break;')[0]
     listening = listening[listening.index('if (play_popup_on_listening_'):listening.index('#ifdef')]
     assert 'ResetDecoder' not in speaking
-    return listening_fixture() + playback_fixture() + rate_fixture(audio) + encoder_fixture(audio) + r'''
+    return (listening_fixture() + playback_fixture() + rate_fixture(audio)
+            + encoder_fixture(audio) + wake_encoder_fixture(main)) + r'''
 #include <atomic>
 #include <cassert>
 #include <deque>
@@ -564,6 +702,8 @@ int main() {
     check_playback();
     check_rates();
     uplink::check_encoder();
+    wake::check<wake::AfeWakeWord>(4096 * 6);
+    wake::check<wake::CustomWakeWord>(4096 * 7);
     App guarded;
     const Field wrong_type{false, "start"}, number{false, nullptr}, valid{true, "start"};
     const Field no_value{true, nullptr}, unknown{true, "unknown"};
@@ -663,4 +803,4 @@ if __name__ == '__main__':
             flags = ['-std=c++20', '-pthread', str(src), '-o', str(exe)]
         subprocess.run([args.cxx, *flags], check=True, cwd=root)
         subprocess.run([exe], check=True, cwd=root, timeout=15)
-        print('PASS: manual release and wake transitions, invalid TTS state, coalesced and split TTS turns, final playback windows, stop/abort, decoder reset, sample-rate recovery, Opus encoder retry and bounded packet admission')
+        print('PASS: manual release and wake transitions, AFE/Custom wake clip errors and recovery, invalid TTS state, coalesced and split TTS turns, final playback windows, stop/abort, decoder reset, sample-rate recovery, Opus encoder retry and bounded packet admission')
