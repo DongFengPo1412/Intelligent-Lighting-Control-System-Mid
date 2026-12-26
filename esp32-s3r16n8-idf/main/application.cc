@@ -107,6 +107,7 @@ void Application::Initialize() {
         
         switch (event) {
             case NetworkEvent::Scanning:
+                network_connected_ = false;
                 display->ShowNotification(Lang::Strings::SCANNING_WIFI, 30000);
                 xEventGroupSetBits(event_group_, MAIN_EVENT_NETWORK_DISCONNECTED);
                 break;
@@ -124,6 +125,7 @@ void Application::Initialize() {
                 break;
             }
             case NetworkEvent::Connected: {
+                network_connected_ = true;
                 std::string msg = Lang::Strings::CONNECTED_TO;
                 msg += data;
                 display->ShowNotification(msg.c_str(), 30000);
@@ -131,10 +133,11 @@ void Application::Initialize() {
                 break;
             }
             case NetworkEvent::Disconnected:
+                network_connected_ = false;
                 xEventGroupSetBits(event_group_, MAIN_EVENT_NETWORK_DISCONNECTED);
                 break;
             case NetworkEvent::WifiConfigModeEnter:
-                // WiFi config mode enter is handled by WifiBoard internally
+                network_connected_ = false;
                 break;
             case NetworkEvent::WifiConfigModeExit:
                 // WiFi config mode exit is handled by WifiBoard internally
@@ -198,6 +201,7 @@ void Application::Run() {
         }
 
         if (bits & MAIN_EVENT_NETWORK_DISCONNECTED) {
+            activation_failures_ = 0;
             HandleNetworkDisconnectedEvent();
         }
 
@@ -213,16 +217,24 @@ void Application::Run() {
             HandleToggleChatEvent();
         }
 
-        if (bits & MAIN_EVENT_START_LISTENING) {
-            HandleStartListeningEvent();
-        }
-
+        // A release and another press can share a batch. Close the old turn first.
         if (bits & MAIN_EVENT_STOP_LISTENING) {
             HandleStopListeningEvent();
         }
 
+        if (bits & MAIN_EVENT_START_LISTENING) {
+            HandleStartListeningEvent();
+        }
+
+        // A connection can arrive before, during or after the recording test.
+        if (bits & (MAIN_EVENT_NETWORK_CONNECTED | MAIN_EVENT_TOGGLE_CHAT |
+                    MAIN_EVENT_STOP_LISTENING | MAIN_EVENT_CLOCK_TICK)) {
+            TryStartActivation(bits & MAIN_EVENT_CLOCK_TICK);
+        }
+
         if (bits & MAIN_EVENT_SEND_AUDIO) {
             while (auto packet = audio_service_.PopPacketFromSendQueue()) {
+                if (!audio_service_.IsAudioProcessorRunning()) continue;
                 if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
                     break;
                 }
@@ -262,26 +274,36 @@ void Application::Run() {
     }
 }
 
+void Application::TryStartActivation(bool retry_tick) {
+    constexpr unsigned max_attempts = 3;
+    if (!network_connected_ || activation_running_ || activation_failures_ >= max_attempts ||
+        (activation_failures_ && !retry_tick)) return;
+    auto state = GetDeviceState();
+    if (state != kDeviceStateStarting && state != kDeviceStateWifiConfiguring) return;
+    if (!SetDeviceState(kDeviceStateActivating)) return;
+
+    // The worker can run before xTaskCreate returns.
+    activation_running_ = true;
+    if (xTaskCreate([](void* arg) {
+            auto* app = static_cast<Application*>(arg);
+            app->ActivationTask();
+            app->activation_running_ = false;
+            vTaskDelete(nullptr);
+        }, "activation", 4096 * 2, this, 2, nullptr) != pdPASS) {
+        activation_running_ = false;
+        SetDeviceState(kDeviceStateWifiConfiguring);
+        ++activation_failures_;
+        ESP_LOGE(TAG, "Cannot start activation task (%u/%u)", activation_failures_, max_attempts);
+        if (activation_failures_ == max_attempts) {
+            Alert(Lang::Strings::ERROR, "Activation failed. Reconnect or restart.");
+        }
+    } else {
+        activation_failures_ = 0;
+    }
+}
+
 void Application::HandleNetworkConnectedEvent() {
     ESP_LOGI(TAG, "Network connected");
-    auto state = GetDeviceState();
-
-    if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring) {
-        // Network is ready, start activation
-        SetDeviceState(kDeviceStateActivating);
-        if (activation_task_handle_ != nullptr) {
-            ESP_LOGW(TAG, "Activation task already running");
-            return;
-        }
-
-        xTaskCreate([](void* arg) {
-            Application* app = static_cast<Application*>(arg);
-            app->ActivationTask();
-            app->activation_task_handle_ = nullptr;
-            vTaskDelete(NULL);
-        }, "activation", 4096 * 2, this, 2, &activation_task_handle_);
-    }
-
     // Update the status bar immediately to show the network state
     auto display = Board::GetInstance().GetDisplay();
     display->UpdateStatusBar(true);
@@ -760,6 +782,7 @@ bool Application::EnsureAudioChannel(unsigned request, bool manual) {
 }
 
 void Application::HandleStartListeningEvent() {
+    if (!manual_listening_requested_) return;
     auto state = GetDeviceState();
     
     if (state == kDeviceStateActivating) {
@@ -776,7 +799,6 @@ void Application::HandleStartListeningEvent() {
         return;
     }
     
-    if (!manual_listening_requested_) return;
     if (state == kDeviceStateIdle) {
         if (!protocol_->IsAudioChannelOpened()) {
             SetDeviceState(kDeviceStateConnecting);
@@ -799,8 +821,9 @@ void Application::HandleStopListeningEvent() {
         audio_service_.EnableAudioTesting(false);
         SetDeviceState(kDeviceStateWifiConfiguring);
         return;
-    } else if (state == kDeviceStateListening && listening_mode_ == kListeningModeManualStop &&
-               !manual_listening_requested_) {
+    } else if (state == kDeviceStateListening && listening_mode_ == kListeningModeManualStop) {
+        // Discard unsent tail frames before stop, even if the channel stays open.
+        audio_service_.EnableVoiceProcessing(false);
         if (protocol_) {
             protocol_->SendStopListening();
         }

@@ -97,6 +97,7 @@ struct AudioTask {
     uint32_t timestamp;
     uint32_t spectrum_epoch = 0;
     uint32_t decoder_epoch = 0;
+    uint32_t encode_epoch = 0;
 };
 
 struct DebugStatistics {
@@ -192,6 +193,8 @@ private:
     std::atomic<bool> audio_input_need_warmup_{false};
     // Odd epochs enable FFT. Each change invalidates pending PCM and tail samples.
     std::atomic<uint32_t> spectrum_epoch_{0};
+    uint32_t voice_epoch_ = 0;    // Encoder epochs are protected by audio_queue_mutex_.
+    uint32_t testing_epoch_ = 0;  // Odd while recording a test clip.
     uint32_t decoder_epoch_ = 0;  // Protected by audio_queue_mutex_.
     bool decoding_ = false;
     bool playing_ = false;  // Protected by audio_queue_mutex_ through PCM and FFT output.
@@ -205,7 +208,8 @@ private:
     void OpusCodecTask();
     bool EnsureEncoder();
     bool EnsureAudioProcessor();
-    void PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t>&& pcm);
+    void PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t>&& pcm, uint32_t testing_epoch = 0);
+    void FinishAudioTestingLocked();
     bool SetDecodeSampleRate(int sample_rate, int frame_duration);
     bool PreparePlaybackPcm(std::vector<int16_t>& pcm);
     void CheckAndUpdateAudioPowerState();

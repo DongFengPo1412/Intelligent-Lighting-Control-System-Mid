@@ -234,6 +234,8 @@ void AudioService::Stop() {
 
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
     ++decoder_epoch_;
+    ++voice_epoch_;
+    if (testing_epoch_ & 1u) ++testing_epoch_;
     voice_detected_ = false;
     audio_send_queue_.clear();
     timestamp_queue_.clear();
@@ -307,10 +309,15 @@ void AudioService::AudioInputTask() {
 
         /* Used for audio testing in NetworkConfiguring mode by clicking the BOOT button */
         if (bits & AS_EVENT_AUDIO_TESTING_RUNNING) {
-            if (audio_testing_queue_.size() >= AUDIO_TESTING_MAX_DURATION_MS / OPUS_FRAME_DURATION_MS) {
-                ESP_LOGW(TAG, "Audio testing queue is full, stopping audio testing");
-                EnableAudioTesting(false);
-                continue;
+            uint32_t testing_epoch;
+            {
+                std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+                if (!(testing_epoch_ & 1u)) continue;
+                if (audio_testing_queue_.size() >= AUDIO_TESTING_MAX_DURATION_MS / OPUS_FRAME_DURATION_MS) {
+                    FinishAudioTestingLocked();
+                    continue;
+                }
+                testing_epoch = testing_epoch_;
             }
             std::vector<int16_t> data;
             int samples = OPUS_FRAME_DURATION_MS * 16000 / 1000;
@@ -323,7 +330,7 @@ void AudioService::AudioInputTask() {
                     }
                     data = std::move(mono_data);
                 }
-                PushTaskToEncodeQueue(kAudioTaskTypeEncodeToTestingQueue, std::move(data));
+                PushTaskToEncodeQueue(kAudioTaskTypeEncodeToTestingQueue, std::move(data), testing_epoch);
                 continue;
             }
         }
@@ -625,7 +632,7 @@ void AudioService::OpusCodecTask() {
                     if (task->type == kAudioTaskTypeEncodeToSendQueue) {
                         {
                             std::lock_guard<std::mutex> lock2(audio_queue_mutex_);
-                            if (service_stopped_) continue;
+                            if (service_stopped_ || task->encode_epoch != voice_epoch_) continue;
                             audio_send_queue_.push_back(std::move(packet));
                         }
                         if (callbacks_.on_send_queue_available) {
@@ -633,6 +640,8 @@ void AudioService::OpusCodecTask() {
                         }
                     } else if (task->type == kAudioTaskTypeEncodeToTestingQueue) {
                         std::lock_guard<std::mutex> lock2(audio_queue_mutex_);
+                        if (service_stopped_ || task->encode_epoch != testing_epoch_ ||
+                            audio_testing_queue_.size() >= AUDIO_TESTING_MAX_DURATION_MS / OPUS_FRAME_DURATION_MS) continue;
                         audio_testing_queue_.push_back(std::move(packet));
                     }
                     debug_statistics_.encode_count++;
@@ -715,7 +724,7 @@ bool AudioService::PreparePlaybackPcm(std::vector<int16_t>& pcm) {
     return true;
 }
 
-void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t>&& pcm) {
+void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t>&& pcm, uint32_t testing_epoch) {
     auto task = std::make_unique<AudioTask>();
     task->type = type;
     task->pcm = std::move(pcm);
@@ -723,8 +732,11 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
     std::unique_lock<std::mutex> lock(audio_queue_mutex_);
 
     // An old callback can still be waiting for space when listening resumes.
-    auto stale = [this, type]() {
-        return type == kAudioTaskTypeEncodeToSendQueue && !audio_processor_->IsCurrentOutput();
+    const bool voice = type == kAudioTaskTypeEncodeToSendQueue;
+    task->encode_epoch = voice ? voice_epoch_ : testing_epoch;
+    auto stale = [this, voice, epoch = task->encode_epoch]() {
+        if (voice) return epoch != voice_epoch_ || !audio_processor_->IsCurrentOutput();
+        return !(epoch & 1u) || epoch != testing_epoch_;
     };
     audio_queue_cv_.wait(lock, [this, &stale]() {
         return service_stopped_ || stale() || audio_encode_queue_.size() < MAX_ENCODE_TASKS_IN_QUEUE;
@@ -858,23 +870,31 @@ void AudioService::EnableVoiceProcessing(bool enable) {
         audio_processor_->Stop();
         xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
         std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+        ++voice_epoch_;  // Reject in-flight encodes; clear already published packets under the same lock.
+        audio_send_queue_.clear();
+        timestamp_queue_.clear();
         voice_detected_ = false;
         audio_queue_cv_.notify_all();
     }
 }
 
 void AudioService::EnableAudioTesting(bool enable) {
-    if (service_stopped_) return;
-    ESP_LOGI(TAG, "%s audio testing", enable ? "Enabling" : "Disabling");
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    if (service_stopped_ || enable == bool(testing_epoch_ & 1u)) return;
     if (enable) {
+        ++testing_epoch_;
+        audio_testing_queue_.clear();
         xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING);
     } else {
-        xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING);
-        /* Copy audio_testing_queue_ to audio_decode_queue_ */
-        std::lock_guard<std::mutex> lock(audio_queue_mutex_);
-        audio_decode_queue_ = std::move(audio_testing_queue_);
-        audio_queue_cv_.notify_all();
+        FinishAudioTestingLocked();
     }
+}
+
+void AudioService::FinishAudioTestingLocked() {
+    ++testing_epoch_;  // Invalidate capture, queued PCM and encodes still in progress.
+    xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING);
+    audio_decode_queue_ = std::move(audio_testing_queue_);
+    audio_queue_cv_.notify_all();
 }
 
 void AudioService::EnableDeviceAec(bool enable) {

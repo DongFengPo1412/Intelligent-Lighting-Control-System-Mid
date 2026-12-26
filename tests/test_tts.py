@@ -201,18 +201,28 @@ namespace uplink {
 #define ESP_LOGE(...)
 #define AS_OPUS_ENC_CONFIG() 1
 using esp_opus_enc_config_t = int;
-enum { OPUS_FRAME_DURATION_MS = 60, kAudioTaskTypeEncodeToSendQueue, kAudioTaskTypeEncodeToTestingQueue };
+enum { OPUS_FRAME_DURATION_MS = 60, kAudioTaskTypeEncodeToSendQueue, kAudioTaskTypeEncodeToTestingQueue,
+       AS_EVENT_AUDIO_TESTING_RUNNING = 1, AUDIO_TESTING_MAX_DURATION_MS = 10000 };
 struct esp_audio_enc_in_frame_t { uint8_t* buffer; uint32_t len; };
 struct esp_audio_enc_out_frame_t { uint8_t* buffer; uint32_t len; int encoded_bytes; };
 struct AudioStreamPacket { int frame_duration, sample_rate, timestamp; std::vector<uint8_t> payload; };
 struct Task {
     int timestamp = 1, type = kAudioTaskTypeEncodeToSendQueue;
+    uint32_t encode_epoch = 0;
     std::vector<int16_t> pcm = std::vector<int16_t>(960);
 };
 struct Encoder {
     bool service_stopped_ = false;
     std::mutex audio_queue_mutex_;
-    std::deque<std::unique_ptr<AudioStreamPacket>> audio_send_queue_, audio_testing_queue_;
+    std::deque<std::unique_ptr<AudioStreamPacket>> audio_send_queue_, audio_testing_queue_, audio_decode_queue_;
+    unsigned voice_epoch_=0, testing_epoch_=0;
+    int event_group_=0;
+    void xEventGroupSetBits(int& bits, int flag) { bits |= flag; }
+    void xEventGroupClearBits(int& bits, int flag) { bits &= ~flag; }
+    struct { void notify_all() {} } audio_queue_cv_;
+    void EnableAudioTesting(bool enable) ''' + block(audio, 'void AudioService::EnableAudioTesting(') + '''
+    void FinishAudioTestingLocked() ''' + block(audio, 'void AudioService::FinishAudioTestingLocked(') + '''
+    std::function<void()> during_encode;
     struct { int encode_count = 0; } debug_statistics_;
     struct { void (*on_send_queue_available)() = nullptr; } callbacks_;
     void* opus_encoder_ = nullptr;
@@ -236,6 +246,7 @@ struct Encoder {
     }
     int esp_opus_enc_process(void*, esp_audio_enc_in_frame_t* in, esp_audio_enc_out_frame_t* out) {
         assert(in->len == 1920 && out->len == 512);
+        if (during_encode) during_encode();
         out->encoded_bytes = bytes;
         return 0;
     }
@@ -273,6 +284,41 @@ void check_encoder() {
         e.encode(&frame);
         assert(e.audio_send_queue_.empty());
     }
+    Encoder turns;
+    turns.during_encode = [&] { ++turns.voice_epoch_; };
+    turns.encode(&frame);
+    assert(turns.audio_send_queue_.empty());
+    turns.during_encode = nullptr;
+    frame.encode_epoch = turns.voice_epoch_;
+    turns.encode(&frame);
+    assert(turns.audio_send_queue_.size() == 1);
+
+    Task clip;
+    clip.type = kAudioTaskTypeEncodeToTestingQueue;
+    turns.EnableAudioTesting(true);
+    clip.encode_epoch = turns.testing_epoch_;
+    turns.encode(&clip);
+    turns.during_encode = [&] {
+        turns.EnableAudioTesting(false);
+        turns.EnableAudioTesting(false);  // Release after auto-stop must preserve playback.
+        assert(turns.audio_decode_queue_.size()==1 && turns.audio_decode_queue_.front()->timestamp==1);
+        turns.EnableAudioTesting(true);
+    };
+    clip.timestamp = 2;
+    turns.encode(&clip);
+    assert(turns.audio_testing_queue_.empty());
+    turns.during_encode = nullptr;
+    clip.encode_epoch = turns.testing_epoch_;
+    clip.timestamp = 3;
+    turns.encode(&clip);
+    turns.EnableAudioTesting(false);
+    assert(turns.audio_decode_queue_.size()==1 && turns.audio_decode_queue_.front()->timestamp==3);
+    turns.EnableAudioTesting(true);
+    clip.encode_epoch = turns.testing_epoch_;
+    for (int i=0; i<180; ++i) turns.encode(&clip);
+    turns.EnableAudioTesting(false);
+    assert(turns.audio_decode_queue_.size()==AUDIO_TESTING_MAX_DURATION_MS / OPUS_FRAME_DURATION_MS);
+
     Encoder stopped;
     stopped.service_stopped_ = true;
     stopped.encode(&frame);
@@ -448,11 +494,11 @@ namespace listening {
 ''' + (main / 'device_state.h').read_text(encoding='utf-8') + '''
 enum ListeningMode ''' + block(protocol, 'enum ListeningMode') + r''';
 enum { kAbortReasonNone, kAbortReasonWakeWordDetected };
-namespace Lang { namespace Sounds { int OGG_POPUP; } }
+namespace Lang { namespace Strings { constexpr auto ERROR="error"; } namespace Sounds { int OGG_POPUP; } }
 struct Protocol {
     bool open=false, succeed=true;
     int opens=0, stops=0, detected=0;
-    std::function<void()> during_open;
+    std::function<void()> during_open, before_stop;
     void CloseAudioChannel() { open=false; }
     bool IsAudioChannelOpened() { return open; }
     bool OpenAudioChannel() {
@@ -460,24 +506,29 @@ struct Protocol {
         if (during_open) during_open();
         return open=succeed;
     }
-    void SendStopListening() { ++stops; }
+    void SendStopListening() { if (before_stop) before_stop(); ++stops; }
     void SendStartListening(int) {}
-    void SendAudio(int) {}
+    int sent=0;
+    bool SendAudio(int) { ++sent; return true; }
     void SendWakeWordDetected(const std::string& word) { assert(word=="test"); ++detected; }
 };
 struct Audio {
     bool enabled=false;
     int encoded=0;
-    void EnableAudioTesting(bool) {}
-    void EnableVoiceProcessing(bool) {}
+    bool processing=false, testing=false;
+    int pending=0;
+    void EnableAudioTesting(bool enable) { testing=enable; }
+    void EnableVoiceProcessing(bool enable) { processing=enable; if (!enable) pending=0; }
+    bool IsAudioProcessorRunning() { return processing; }
     void EnableWakeWordDetection(bool enable) { enabled=enable; }
     void PlaySound(int) {}
     void EncodeWakeWord() { ++encoded; }
     std::string GetLastWakeWord() { return "test"; }
-    int PopPacketFromSendQueue() { return 0; }
+    int PopPacketFromSendQueue() { return pending ? pending-- : 0; }
     int PopWakeWordPacket() { return 0; }
 };
 struct App {
+    using Application = App;
     DeviceState state=kDeviceStateIdle;
     Protocol channel;
     Protocol* protocol_=&channel;
@@ -488,7 +539,27 @@ struct App {
     std::atomic<unsigned> channel_request_{0};
     bool EnsureAudioChannel(unsigned request, bool manual) ''' + block(app, 'bool Application::EnsureAudioChannel(') + r'''
     int event_group_=0;
-    enum { MAIN_EVENT_START_LISTENING=1, MAIN_EVENT_STOP_LISTENING=2 };
+    enum { MAIN_EVENT_START_LISTENING=1, MAIN_EVENT_STOP_LISTENING=2, MAIN_EVENT_TOGGLE_CHAT=4,
+           MAIN_EVENT_SEND_AUDIO=8, MAIN_EVENT_CLOCK_TICK=16, MAIN_EVENT_NETWORK_CONNECTED=32,
+           MAIN_EVENT_NETWORK_DISCONNECTED=64, pdPASS=1 };
+    std::atomic<bool> network_connected_{false}, activation_running_{false};
+    unsigned activation_failures_=0;
+    int attempts=0, fail_count=0, alerts=0;
+    void Alert(const char*, const char*) { ++alerts; }
+    void ActivationTask() {}
+    static void vTaskDelete(void*) {}
+    int xTaskCreate(void(*)(void*),const char*,int,void*,int,void*) {
+        return ++attempts>fail_count ? pdPASS : 0;
+    }
+    void network(bool up) {
+        network_connected_=up;
+        event_group_|=up ? MAIN_EVENT_NETWORK_CONNECTED : MAIN_EVENT_NETWORK_DISCONNECTED;
+    }
+    void HandleNetworkDisconnectedEvent() {}
+    void HandleNetworkConnectedEvent() {}
+    void HandleActivationDoneEvent() {}
+    void HandleStateChangedEvent() {}
+    enum { MAIN_EVENT_ACTIVATION_DONE=128, MAIN_EVENT_STATE_CHANGED=256 };
     void xEventGroupSetBits(int& bits, int flag) { bits |= flag; }
     std::deque<std::function<void()>> fifo;
     void Schedule(std::function<void()> f) { fifo.push_back(std::move(f)); }
@@ -496,7 +567,7 @@ struct App {
     void batch() {
         int bits=event_group_;
         event_group_=0;
-        ''' + app[app.index('if (bits & MAIN_EVENT_START_LISTENING)'):app.index('if (bits & MAIN_EVENT_SEND_AUDIO)')].rstrip() + '''
+        ''' + app[app.index('if (bits & MAIN_EVENT_NETWORK_CONNECTED)'):app.index('if (bits & MAIN_EVENT_WAKE_WORD_DETECTED)')].rstrip() + '''
     }
     DeviceState GetDeviceState() { return state; }
     bool valid(DeviceState from, DeviceState to) ''' + block(machine, 'bool DeviceStateMachine::IsValidTransition(') + '''
@@ -514,7 +585,7 @@ struct App {
         '    void ' + sig + ' ' + block(app, 'void Application::' + sig)
         for sig in (
             'StartListening()', 'StopListening()', 'HandleStartListeningEvent()',
-            'HandleStopListeningEvent()',
+            'HandleStopListeningEvent()', 'HandleToggleChatEvent()', 'TryStartActivation(bool retry_tick)',
             'HandleWakeWordDetectedEvent()', 'ContinueWakeWordInvoke(const std::string& wake_word, unsigned request)',
             'WakeWordInvoke(const std::string& wake_word)', 'SetListeningMode(ListeningMode mode)',
         )
@@ -535,7 +606,17 @@ void check() {
     App hold;
     hold.StartListening(); hold.batch(); hold.drain();
     assert(hold.state==kDeviceStateListening && hold.listening_mode_==kListeningModeManualStop);
+    hold.audio_service_.processing=true;
+    hold.audio_service_.pending=2;
+    hold.event_group_|=App::MAIN_EVENT_SEND_AUDIO;
+    hold.channel.before_stop=[&] {
+        assert(!hold.audio_service_.processing && !hold.audio_service_.pending && !hold.channel.sent);
+    };
     hold.StopListening(); hold.batch();
+    hold.audio_service_.pending=1;
+    hold.event_group_|=App::MAIN_EVENT_SEND_AUDIO;
+    hold.batch();
+    assert(!hold.audio_service_.processing && !hold.channel.sent && !hold.audio_service_.pending);
     assert(hold.channel.open && hold.channel.stops==1 && hold.state==kDeviceStateIdle);
     hold.HandleWakeWordDetectedEvent(); hold.drain();
     assert(hold.channel.opens==1 && hold.channel.detected==1 && hold.state==kDeviceStateListening);
@@ -556,6 +637,71 @@ void check() {
     fast.StartListening(); fast.StopListening(); fast.StartListening();
     fast.batch(); fast.drain();
     assert(fast.state==kDeviceStateListening && fast.channel.stops==0);
+    fast.audio_service_.processing=true;
+    fast.audio_service_.pending=2;
+    fast.event_group_|=App::MAIN_EVENT_SEND_AUDIO;
+    fast.StopListening(); fast.StartListening(); fast.batch();
+    assert(fast.state==kDeviceStateListening && fast.channel.stops==1);
+    assert(!fast.audio_service_.processing && !fast.audio_service_.pending && !fast.channel.sent);
+    fast.audio_service_.processing=true;
+    fast.audio_service_.pending=1;
+    fast.event_group_|=App::MAIN_EVENT_SEND_AUDIO;
+    fast.batch();
+    assert(fast.channel.sent==1);
+
+    for (bool toggle : {false,true}) {
+        for (int order : {0,1,2,3}) {
+            App setup;
+            setup.state=kDeviceStateWifiConfiguring;
+            if (toggle) setup.event_group_|=App::MAIN_EVENT_TOGGLE_CHAT;
+            else setup.StartListening();
+            setup.batch();
+            assert(setup.state==kDeviceStateAudioTesting && setup.audio_service_.testing);
+            if (order!=0) setup.network(true);
+            if (order==1) setup.batch();
+            if (order==3) setup.network(false);
+            if (toggle) setup.event_group_|=App::MAIN_EVENT_TOGGLE_CHAT;
+            else setup.StopListening();
+            setup.batch();
+            assert(!setup.audio_service_.testing);
+            if (order==0 || order==3) {
+                assert(setup.attempts==0 && setup.state==kDeviceStateWifiConfiguring);
+                setup.network(true); setup.batch();
+            }
+            assert(setup.attempts==1 && setup.state==kDeviceStateActivating);
+            setup.network(true); setup.batch();
+            assert(setup.attempts==1);
+        }
+    }
+    App offline;
+    offline.state=kDeviceStateStarting;
+    offline.fail_count=1;
+    offline.network(true); offline.batch();
+    offline.network(false);
+    offline.event_group_|=App::MAIN_EVENT_CLOCK_TICK; offline.batch();
+    assert(offline.attempts==1 && !offline.activation_running_);
+    offline.network(true); offline.batch();
+    assert(offline.attempts==2 && offline.activation_running_);
+
+    for (int failures : {1,2,10}) {
+        App boot;
+        boot.fail_count=failures;
+        boot.state=kDeviceStateStarting;
+        boot.network(true); boot.batch();
+        assert(boot.state==kDeviceStateWifiConfiguring && !boot.activation_running_);
+        boot.network(true); boot.batch();
+        assert(boot.attempts==1);
+        for (int n=0; n<10; ++n) {
+            boot.event_group_|=App::MAIN_EVENT_CLOCK_TICK; boot.batch();
+        }
+        if (failures<3) {
+            assert(boot.activation_running_ && boot.attempts==failures+1 && !boot.alerts);
+        } else {
+            assert(!boot.activation_running_ && boot.attempts==3 && boot.alerts==1);
+            boot.fail_count=0; boot.network(false); boot.network(true); boot.batch();
+            assert(boot.attempts==4 && boot.activation_running_);
+        }
+    }
     App failed;
     failed.channel.succeed=false;
     failed.HandleWakeWordDetectedEvent(); failed.drain();
@@ -636,9 +782,10 @@ struct Processor {
         try { AudioProcessorTask(); } catch(int) {}
     }
 };
-struct AudioTask {int type, timestamp; std::vector<int16_t> pcm;};
+struct AudioTask {int type, timestamp; uint32_t encode_epoch=0; std::vector<int16_t> pcm;};
 struct Queue {
     Processor* audio_processor_;
+    unsigned voice_epoch_=0, testing_epoch_=0;
     bool service_stopped_=false;
     std::mutex audio_queue_mutex_;
     std::deque<int> timestamp_queue_;
@@ -651,7 +798,7 @@ struct Queue {
             assert(ready());
         }
     } audio_queue_cv_;
-    void submit(int type, std::vector<int16_t>&& pcm) """ + block(audio,'void AudioService::PushTaskToEncodeQueue(') + """
+    void submit(int type, std::vector<int16_t>&& pcm, uint32_t testing_epoch=0) """ + block(audio,'void AudioService::PushTaskToEncodeQueue(') + """
 };
 void check() {
     for (int n : {160,256,320,480,512,800,960}) {
@@ -698,6 +845,14 @@ void check() {
     p.push(full);
     assert(q.audio_encode_queue_.size()==1 && q.audio_encode_queue_.front()->timestamp==77);
     assert(events==2);
+    q.testing_epoch_=3;
+    q.submit(1,{1},1); // Capture returned after a new recording began.
+    assert(q.audio_encode_queue_.size()==1);
+    q.submit(1,{2},3);
+    assert(q.audio_encode_queue_.back()->encode_epoch==3);
+    q.audio_queue_cv_.on_full=[&](){q.testing_epoch_=5;};
+    q.submit(1,{3},3); // Recording restarted while waiting for encoder space.
+    assert(q.audio_encode_queue_.size()==2);
 }
 #undef ESP_LOGI
 #undef ESP_LOGW
@@ -817,6 +972,7 @@ struct AudioService {
     std::condition_variable audio_queue_cv_;
     bool voice_detected_ = false;
     int decoder_epoch_ = 0;
+    unsigned voice_epoch_=0, testing_epoch_=0;
     std::deque<int> audio_encode_queue_, audio_decode_queue_, audio_playback_queue_;
     std::deque<int> audio_testing_queue_, audio_send_queue_, timestamp_queue_;
     void* input_resampler_=nullptr;
@@ -865,7 +1021,14 @@ void check(){
         assert((bits & running) && contexts==1 && !configs);
         svc.voice_detected_=true;
         enable(false);
-        if (!wake) assert(!svc.voice_detected_);
+        if (!wake) {
+            assert(!svc.voice_detected_);
+            svc.audio_send_queue_.push_back(22);
+            svc.timestamp_queue_.push_back(77);
+            auto epoch=svc.voice_epoch_;
+            enable(false);
+            assert(svc.voice_epoch_!=epoch && svc.audio_send_queue_.empty() && svc.timestamp_queue_.empty());
+        }
         enable(true);
         assert((bits & running) && attempts==1);
         assert(!wake || svc.wake.wake_words_.size()==1);
@@ -1130,4 +1293,4 @@ if __name__ == '__main__':
             flags = ['-std=c++20', '-pthread', str(src), '-o', str(exe)]
         subprocess.run([args.cxx, *flags], check=True, cwd=root)
         subprocess.run([exe], check=True, cwd=root, timeout=15)
-        print('PASS: AFE turn boundaries, late fetch and queue admission, S3 task group and AFE startup rollback/retry, manual release and wake transitions, AFE/Custom wake clip errors and recovery, invalid TTS state, coalesced and split TTS turns, final playback windows, stop/abort, decoder reset, sample-rate recovery, Opus encoder retry and bounded packet admission')
+        print('PASS: setup recording, connection ordering, bounded activation retries, manual stop and encoder isolation, AFE turn boundaries, late fetch and queue admission, S3 task group and AFE startup rollback/retry, manual release and wake transitions, AFE/Custom wake clip errors and recovery, invalid TTS state, coalesced and split TTS turns, final playback windows, stop/abort, decoder reset, sample-rate recovery, Opus encoder retry and bounded packet admission')

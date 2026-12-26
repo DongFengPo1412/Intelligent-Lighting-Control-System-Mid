@@ -145,7 +145,9 @@ private:
     bool assets_version_checked_ = false;
     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
     int clock_ticks_ = 0;
-    TaskHandle_t activation_task_handle_ = nullptr;
+    std::atomic<bool> network_connected_{false};
+    std::atomic<bool> activation_running_{false};
+    unsigned activation_failures_ = 0;
 
 
     // Event handlers
@@ -161,6 +163,7 @@ private:
     void ContinueWakeWordInvoke(const std::string& wake_word, unsigned request);
 
     // Activation task (runs in background)
+    void TryStartActivation(bool retry_tick);
     void ActivationTask();
 
     // Helper methods
