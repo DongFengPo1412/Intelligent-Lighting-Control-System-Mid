@@ -30,10 +30,10 @@ struct Samples {
 struct Task { Samples pcm; uint32_t spectrum_epoch; } input;
 struct Epoch { uint32_t value; uint32_t load(){return value;} } spectrum_epoch_={1};
 int events,tail;
-const int UART_NUM_1=1;
+const int UART_NUM_1=1, ESP_OK=0;
 float sqrtf(float x) {return __builtin_sqrtf(x);}
 void dsps_wind_hann_f32(float*,int){}
-void dsps_fft2r_init_fc32(float*,int){}
+int dsps_fft2r_init_fc32(float*,int){return ESP_OK;}
 void uart_write_bytes(int,const char*,int) {events=10*events+1;}
 void feed(int length,int start,int stop,uint32_t epoch=1) {
     Task* task=&input;

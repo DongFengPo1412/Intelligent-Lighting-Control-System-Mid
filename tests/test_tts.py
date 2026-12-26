@@ -24,16 +24,22 @@ def playback_fixture():
     return r'''
 #include <atomic>
 #include <cassert>
+#include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <vector>
 
+#define ESP_LOGI(...)
 #define CONFIG_USE_SERVER_AEC 1
 struct Frame {
-    int16_t pcm[1440]{};
+    std::vector<int16_t> pcm = std::vector<int16_t>(1440);
     unsigned spectrum_epoch=1, decoder_epoch=0, timestamp=73;
 };
 struct Probe {
@@ -65,26 +71,41 @@ struct Playback {
         WaitForPlaybackQueueEmpty();
         assert(!audio_queue_cv_.ready);
     }
-    int windows=0;
-    const int UART_NUM_1=1;
-    void dsps_wind_hann_f32(float*,int) {}
-    void dsps_fft2r_init_fc32(float*,int) {}
-    void uart_write_bytes(int,const char*,int) { check_busy(); ++windows; }
-    void play_last(bool interrupt) {
+    int windows=0, init_calls=0, transforms=0, reversals=0;
+    std::string last_frame;
+    enum { ESP_OK=0, UART_NUM_1=1 };
+    // Fail the first call to each DSP stage. Keep the samples as synthetic bins.
+    void dsps_wind_hann_f32(float* weights,int n) { std::fill_n(weights,n,1.f); }
+    int dsps_fft2r_init_fc32(float*,int) { return ++init_calls==1 ? -1 : ESP_OK; }
+    int dsps_fft2r_fc32(float*,int) { return ++transforms==1 ? -1 : ESP_OK; }
+    int dsps_bit_rev_fc32(float*,int) { return ++reversals==1 ? -1 : ESP_OK; }
+    void uart_write_bytes(int,const char* frame,int size) {
+        check_busy();
+        last_frame.assign(frame,size);
+        ++windows;
+    }
+    void play_last(bool interrupt, int voiced_samples=0) {
         audio_playback_queue_.push_back(std::make_unique<Frame>());
+        if (voiced_samples) audio_playback_queue_.back()->pcm.assign(voiced_samples,2048);
         std::unique_lock<std::mutex> lock(audio_queue_mutex_);
         ''' + output[output.index('auto task ='):output.index('if (!codec_->output_enabled())')] + '''
         check_busy();
         if (interrupt) ResetDecoder();
         int before=audio_queue_cv_.notifications;
-        ''' + output[output.index('if ((task->spectrum_epoch'):output.index('static float fft_buf[')] + '''
-            assert(false); // the test packet contains only silence
-        }}
-        ''' + output[output.index('last_output_time_ ='):output.rindex('audio_queue_cv_.notify_all();') + len('audio_queue_cv_.notify_all();')] + '''
+        ''' + output[output.index('if ((task->spectrum_epoch'):output.rindex('audio_queue_cv_.notify_all();') + len('audio_queue_cv_.notify_all();')] + '''
         assert(audio_queue_cv_.notifications > before);
     }
 };
+#undef ESP_LOGI
 void check_playback() {
+    Playback p;
+    p.play_last(false,512);    // Initialization fails without calling the FFT.
+    assert(p.init_calls==1 && !p.transforms && !p.reversals && !p.windows && p.IsIdle());
+    p.play_last(false,512);    // Initialization succeeds, transform fails.
+    assert(p.init_calls==2 && p.transforms==1 && !p.reversals && !p.windows && p.IsIdle());
+    p.play_last(false,1024);   // Bit reversal fails, next window in this packet succeeds.
+    assert(p.init_calls==2 && p.transforms==3 && p.reversals==2 && p.windows==1);
+    assert(p.last_frame.starts_with("f,1,") && p.IsIdle());
     for (bool interrupt : {false,true}) {
         Playback player;
         player.testing_epoch_=1;  // An empty recording queue can still be live.
@@ -92,6 +113,7 @@ void check_playback() {
         player.testing_epoch_=2;
         player.play_last(interrupt);
         assert(player.windows == (interrupt ? 0 : 2));
+        assert(!player.init_calls && !player.transforms && !player.reversals);
         assert(player.timestamp_queue_.size() == (interrupt ? 0 : 1));
         assert(player.IsIdle());
         player.WaitForPlaybackQueueEmpty();
@@ -1550,4 +1572,4 @@ if __name__ == '__main__':
             flags = ['-std=c++20', '-pthread', str(src), '-o', str(exe)]
         subprocess.run([args.cxx, *flags], check=True, cwd=root)
         subprocess.run([exe], check=True, cwd=root, timeout=15)
-        print('PASS: MCP integer validation, wake input and callback isolation, manual priority, microphone timeout units, stale reads across restarts, setup recording and automatic exit, connection ordering, bounded activation retries, manual stop and encoder isolation, AFE turn boundaries, late fetch and queue admission, S3 task group and AFE startup rollback/retry, manual release and wake transitions, AFE/Custom wake clip errors and recovery, invalid TTS state, coalesced and split TTS turns, final playback windows, stop/abort, decoder reset, sample-rate recovery, Opus encoder retry and bounded packet admission')
+        print('PASS: MCP integer validation, wake input and callback isolation, manual priority, microphone timeout units, stale reads across restarts, setup recording and automatic exit, connection ordering, bounded activation retries, manual stop and encoder isolation, AFE turn boundaries, late fetch and queue admission, S3 task group and AFE startup rollback/retry, manual release and wake transitions, AFE/Custom wake clip errors and recovery, invalid TTS state, coalesced and split TTS turns, final playback windows, FFT failure recovery, stop/abort, decoder reset, sample-rate recovery, Opus encoder retry and bounded packet admission')

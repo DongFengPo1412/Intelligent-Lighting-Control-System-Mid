@@ -48,7 +48,7 @@ The S3 handles the speech client and playback analysis; WROOM handles pixels, se
 
 - **Task allocation across nodes:** speech/playback analysis, vision, and display execution use separate processors connected by a text serial protocol, allowing input paths to be debugged independently.
 - **Shared coordinate mapping:** drawing and spectrum output use `MatrixLayout::PixelIndex`, currently computing alternating row directions on one 16×16 panel.
-- **Audio-to-display path:** the S3 sends `f,beat,b0,...,b15`. WROOM parses and refreshes spectra immediately; ordinary modes submit display updates from the loop at intervals greater than 30 ms.
+- **Audio-to-display path:** The S3 sends `f,beat,b0,...,b15`. If FFT initialization, the transform or bit reversal fails, it skips that frame and resumes on the next window. WROOM parses and refreshes spectra immediately; ordinary modes submit display updates from the loop at intervals greater than 30 ms.
 - **Mode conflict handling:** complete valid UART mode commands from S3, Jetson or USB can switch immediately, including leaving music; the old 1.2 s UART guard is gone. Blinker E/F game launchers still reject mode 15, so arbitration remains input-specific.
 
 Equations, band boundaries, game details, and protocol issues are in the [technical notes](docs/technical-notes.en.md). Deployment and feature checks are in the [operation guide](docs/setup.en.md).

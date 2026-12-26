@@ -401,15 +401,9 @@ if ((task->spectrum_epoch & 1u) && task->spectrum_epoch == spectrum_epoch_.load(
     static int fft_fill = 0;
     static uint32_t window_epoch = 0;
     static float hann_win[FFT_SIZE];
-    static bool hann_ready = false;
+    static bool fft_ready = false;
     static float peak_tracker = 0.01f;
     static float prev_low_energy = 0.0f;
-
-    if (!hann_ready) {
-        dsps_wind_hann_f32(hann_win, FFT_SIZE);
-        dsps_fft2r_init_fc32(nullptr, FFT_SIZE);
-        hann_ready = true;
-    }
 
     if (window_epoch != task->spectrum_epoch) {
         window_epoch = task->spectrum_epoch;
@@ -440,15 +434,23 @@ if ((task->spectrum_epoch & 1u) && task->spectrum_epoch == spectrum_epoch_.load(
             continue;
         }
 
-        // FFT计算
+        // Retry initialization on the next non-silent window, even in this packet.
+        if (!fft_ready) {
+            if (dsps_fft2r_init_fc32(nullptr, FFT_SIZE) != ESP_OK) continue;
+            dsps_wind_hann_f32(hann_win, FFT_SIZE);
+            fft_ready = true;
+        }
+
         static float fft_buf[FFT_SIZE * 2];
         for (int i = 0; i < FFT_SIZE; i++) {
             fft_buf[i * 2]     = (float)fft_accum[i] / 32768.0f * hann_win[i];
             fft_buf[i * 2 + 1] = 0.0f;
         }
 
-        dsps_fft2r_fc32(fft_buf, FFT_SIZE);
-        dsps_bit_rev_fc32(fft_buf, FFT_SIZE);
+        if (dsps_fft2r_fc32(fft_buf, FFT_SIZE) != ESP_OK ||
+            dsps_bit_rev_fc32(fft_buf, FFT_SIZE) != ESP_OK) {
+            continue;  // Do not update beat/peak history or transmit invalid bins.
+        }
 
         static float magnitude[FFT_SIZE / 2];
         for (int i = 0; i < FFT_SIZE / 2; i++) {

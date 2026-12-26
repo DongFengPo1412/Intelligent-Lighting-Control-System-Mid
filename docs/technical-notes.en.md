@@ -62,6 +62,8 @@ X[k]=\sum_{n=0}^{N-1}u[n]w[n]e^{-j2\pi kn/N}
 
 RMS is computed on **unwindowed** u[n]. Below 0.005 RMS, the sender emits a zero frame, resets the peak and beat history, and removes only the current 512 samples. It continues through any remaining full windows and keeps a partial tail. Windows are contiguous and non-overlapping. Two packets of 1,440 samples yield five complete windows and 320 samples for the next packet. A change of music mode or decoder reset invalidates the previous tail and beat history. At 24 kHz, the theoretical window duration is 21.33 ms and bin spacing is 46.875 Hz; neither is measured compute latency or a guaranteed packet rate.
 
+The S3 initializes the FFT on the first non-silent window. If initialization fails, it retries on the next non-silent window. A failure during initialization, the transform or bit reversal suppresses the frame for that window and leaves the peak and beat history intact. Playback continues. [The host test](../tests/test_tts.py) injects all three failures and checks that the next valid window in the same packet still produces a frame.
+
 ### Bands, amplitude, and beat rule
 
 Edges are `[1,2,3,4,5,7,9,12,16,22,30,41,56,76,103,140,200]`. Each half-open interval produces the **mean magnitude**. DC and bins 200–255 are omitted. This is not a standard Mel/Bark filter bank or compression of all 256 bins. At 24 kHz, used bin centers span approximately 46.875–9328.125 Hz.
