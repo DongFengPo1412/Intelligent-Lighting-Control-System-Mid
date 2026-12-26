@@ -57,8 +57,42 @@ struct Playback {
     bool decoding_=false, playing_=false, service_stopped_=false;
     unsigned decoder_epoch_=0, testing_epoch_=0;
     std::atomic<unsigned> spectrum_epoch_{1};
-    std::chrono::steady_clock::time_point last_output_time_;
-    struct { int playback_count=0; } debug_statistics_;
+    static constexpr int AUDIO_POWER_TIMEOUT_MS=15000, AUDIO_POWER_CHECK_INTERVAL_MS=1000;
+    std::mutex audio_power_mutex_, input_resampler_mutex_;
+    unsigned input_reads_=0, output_writes_=0;
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point last_output_time_, last_input_time_;
+    int audio_power_timer_=1;
+    void esp_timer_stop(int) { timer=false; }
+    void esp_timer_start_periodic(int,int) { timer=true; }
+    bool tx=true, rx=true, timer=true, shared_clock=false, read_ok=true;
+    Playback* codec_=this;
+    bool output_enabled() const { return tx; }
+    bool input_enabled() const { return rx; }
+    bool duplex() const { return shared_clock; }
+    int input_sample_rate() const { return 16000; }
+    int input_channels() const { return 1; }
+    void EnableInput(bool enable) { rx=enable; }
+    void EnableOutput(bool enable) { tx=enable; }
+    void CheckAndUpdateAudioPowerState() ''' + block(audio,'void AudioService::CheckAndUpdateAudioPowerState()') + '''
+    void OutputData(std::vector<int16_t>&) {
+        check_busy();
+        // Let an expired power check preempt the task right before the I2S write.
+        CheckAndUpdateAudioPowerState();
+        assert(tx && timer);
+    }
+    bool InputData(std::vector<int16_t>& data) {
+        CheckAndUpdateAudioPowerState();
+        assert(rx && timer && data.size()==160);
+        return read_ok;
+    }
+    using esp_ae_sample_t = void*;
+    void* input_resampler_=nullptr;
+    void esp_ae_rate_cvt_get_max_out_sample_num(...) { assert(false); }
+    void esp_ae_rate_cvt_process(...) { assert(false); }
+    struct { int playback_count=0, input_count=0; } debug_statistics_;
+    bool ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples)
+        ''' + block(audio, 'bool AudioService::ReadAudioData(') + '''
     void* opus_decoder_=nullptr;
     void* output_resampler_=nullptr;
     void esp_opus_dec_reset(void*) {}
@@ -88,8 +122,7 @@ struct Playback {
         audio_playback_queue_.push_back(std::make_unique<Frame>());
         if (voiced_samples) audio_playback_queue_.back()->pcm.assign(voiced_samples,2048);
         std::unique_lock<std::mutex> lock(audio_queue_mutex_);
-        ''' + output[output.index('auto task ='):output.index('if (!codec_->output_enabled())')] + '''
-        check_busy();
+        ''' + output[output.index('auto task ='):output.index('if ((task->spectrum_epoch')] + '''
         if (interrupt) ResetDecoder();
         int before=audio_queue_cv_.notifications;
         ''' + output[output.index('if ((task->spectrum_epoch'):output.rindex('audio_queue_cv_.notify_all();') + len('audio_queue_cv_.notify_all();')] + '''
@@ -97,6 +130,35 @@ struct Playback {
     }
 };
 #undef ESP_LOGI
+void check_audio_power() {
+    using namespace std::chrono_literals;
+    Playback p;
+    const auto expired=Playback::Clock::now()-16s;
+    p.last_input_time_=p.last_output_time_=expired;
+    p.play_last(false);
+    p.CheckAndUpdateAudioPowerState();
+    assert(!p.rx && p.tx && p.timer && p.IsIdle() && !p.output_writes_);
+    p.last_output_time_=expired;
+    p.CheckAndUpdateAudioPowerState();
+    assert(!p.tx && !p.timer);
+    p.play_last(false);
+    p.play_last(false);
+    assert(p.tx && p.timer && p.debug_statistics_.playback_count==3 && p.IsIdle());
+
+    std::vector<int16_t> samples;
+    assert(p.ReadAudioData(samples,16000,160));
+    p.shared_clock=true;
+    p.last_output_time_=expired;
+    p.CheckAndUpdateAudioPowerState();
+    assert(p.rx && p.tx);
+    p.last_input_time_=expired;
+    p.read_ok=false;
+    assert(!p.ReadAudioData(samples,16000,160) && !p.input_reads_);
+    p.CheckAndUpdateAudioPowerState();
+    assert(!p.rx && !p.tx && !p.timer);
+    p.read_ok=true;
+    assert(p.ReadAudioData(samples,16000,160) && p.rx && p.timer);
+}
 void check_playback() {
     Playback p;
     p.play_last(false,512);    // Initialization fails without calling the FFT.
@@ -1213,7 +1275,7 @@ struct AfeAudioProcessor: Backend {
 struct AudioService {
     int event_group_=1, audio_power_timer_=1;
     bool service_stopped_=true, wake_word_initialized_=false, audio_processor_initialized_=false, audio_input_need_warmup_=false;
-    std::mutex input_resampler_mutex_, audio_queue_mutex_;
+    std::mutex input_resampler_mutex_, audio_queue_mutex_, audio_power_mutex_;
     std::condition_variable audio_queue_cv_;
     bool voice_detected_ = false;
     int decoder_epoch_ = 0;
@@ -1463,6 +1525,7 @@ int main() {
     }
     listening::check();
     check_playback();
+    check_audio_power();
     check_rates();
     uplink::check_encoder();
     wake::check<wake::AfeWakeWord>(4096 * 6);
@@ -1572,4 +1635,4 @@ if __name__ == '__main__':
             flags = ['-std=c++20', '-pthread', str(src), '-o', str(exe)]
         subprocess.run([args.cxx, *flags], check=True, cwd=root)
         subprocess.run([exe], check=True, cwd=root, timeout=15)
-        print('PASS: MCP integer validation, wake input and callback isolation, manual priority, microphone timeout units, stale reads across restarts, setup recording and automatic exit, connection ordering, bounded activation retries, manual stop and encoder isolation, AFE turn boundaries, late fetch and queue admission, S3 task group and AFE startup rollback/retry, manual release and wake transitions, AFE/Custom wake clip errors and recovery, invalid TTS state, coalesced and split TTS turns, final playback windows, FFT failure recovery, stop/abort, decoder reset, sample-rate recovery, Opus encoder retry and bounded packet admission')
+        print('PASS: MCP integer validation, wake input and callback isolation, manual priority, microphone timeout units, idle power transitions during I2S reads/writes, stale reads across restarts, setup recording and automatic exit, connection ordering, bounded activation retries, manual stop and encoder isolation, AFE turn boundaries, late fetch and queue admission, S3 task group and AFE startup rollback/retry, manual release and wake transitions, AFE/Custom wake clip errors and recovery, invalid TTS state, coalesced and split TTS turns, final playback windows, FFT failure recovery, stop/abort, decoder reset, sample-rate recovery, Opus encoder retry and bounded packet admission')

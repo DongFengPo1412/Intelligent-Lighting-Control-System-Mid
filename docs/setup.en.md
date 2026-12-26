@@ -4,7 +4,7 @@
 
 [Structure](#structure) · [Hardware](#hardware) · [WROOM](#wroom) · [S3](#s3) · [Jetson](#jetson) · [Operation checks](#operation) · [Troubleshooting](#troubleshooting)
 
-Verification includes 34 WebAssembly checks, AFE turn boundaries, TTS sequencing and wake clip recovery tests, a WROOM firmware build and compilation of twelve S3 source files.
+Verification includes 34 WebAssembly checks and tests of AFE turn boundaries, I²S idle shutdown, TTS sequencing and wake clip recovery. Both WROOM and S3 firmware builds passed. The S3 build used ESP-IDF v5.5.4, the `bread-compact-wifi` board profile, a local `sdkconfig` and locally installed dependencies.
 
 <a id="structure"></a>
 

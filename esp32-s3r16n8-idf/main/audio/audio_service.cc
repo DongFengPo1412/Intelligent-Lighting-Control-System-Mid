@@ -213,9 +213,11 @@ bool AudioService::Start() {
             static_cast<AudioService*>(arg)->OpusCodecTask();
         vTaskDelete(nullptr);
     }, "opus_codec", 2048 * 12, 2);
-    ready = ready && esp_timer_start_periodic(audio_power_timer_, 1000000) == ESP_OK;
-
-    service_stopped_ = !ready;
+    {
+        std::lock_guard<std::mutex> power(audio_power_mutex_);
+        ready = ready && esp_timer_start_periodic(audio_power_timer_, 1000000) == ESP_OK;
+        service_stopped_ = !ready;
+    }
     for (unsigned i = 0; i < created; ++i) {
         xTaskNotify(workers[i], ready ? run_worker : cancel_worker, eSetValueWithOverwrite);
     }
@@ -224,8 +226,11 @@ bool AudioService::Start() {
 
 void AudioService::Stop() {
     SetMusicMode(false);
-    esp_timer_stop(audio_power_timer_);
-    service_stopped_ = true;
+    {
+        std::lock_guard<std::mutex> power(audio_power_mutex_);
+        service_stopped_ = true;
+        esp_timer_stop(audio_power_timer_);
+    }
     // OTA failure can restart this service without recreating the AFE worker.
     if (audio_processor_initialized_) audio_processor_->Stop();
     if (wake_word_initialized_) wake_word_->Stop();
@@ -248,39 +253,39 @@ void AudioService::Stop() {
 }
 
 bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples) {
-    if (!codec_->input_enabled()) {
-        esp_timer_stop(audio_power_timer_);
-        esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
-        codec_->EnableInput(true);
+    const bool resample = codec_->input_sample_rate() != sample_rate;
+    const int frames = resample ? samples * codec_->input_sample_rate() / sample_rate : samples;
+    data.resize(frames * codec_->input_channels());
+    {
+        std::unique_lock<std::mutex> power(audio_power_mutex_);
+        if (service_stopped_) return false;
+        if (!codec_->input_enabled()) {
+            esp_timer_stop(audio_power_timer_);
+            esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
+            codec_->EnableInput(true);
+        }
+        ++input_reads_;
+        power.unlock();
+        const bool received = codec_->InputData(data);
+        power.lock();
+        --input_reads_;
+        if (!received) return false;
+        last_input_time_ = std::chrono::steady_clock::now();
+        ++debug_statistics_.input_count;
     }
 
-    if (codec_->input_sample_rate() != sample_rate) {
-        data.resize(samples * codec_->input_sample_rate() / sample_rate * codec_->input_channels());
-        if (!codec_->InputData(data)) {
-            return false;
-        }
-        if (input_resampler_ != nullptr) {
-            std::lock_guard<std::mutex> lock(input_resampler_mutex_);
-            uint32_t in_sample_num = data.size() / codec_->input_channels();
-            uint32_t output_samples = 0;
-            esp_ae_rate_cvt_get_max_out_sample_num(input_resampler_, in_sample_num, &output_samples);
-            auto resampled = std::vector<int16_t>(output_samples * codec_->input_channels());
-            uint32_t actual_output = output_samples;
-            esp_ae_rate_cvt_process(input_resampler_, (esp_ae_sample_t)data.data(), in_sample_num,
-                                   (esp_ae_sample_t)resampled.data(), &actual_output);
-            resampled.resize(actual_output * codec_->input_channels());
-            data = std::move(resampled);
-        }
-    } else {
-        data.resize(samples * codec_->input_channels());
-        if (!codec_->InputData(data)) {
-            return false;
-        }
+    if (resample && input_resampler_ != nullptr) {
+        std::lock_guard<std::mutex> lock(input_resampler_mutex_);
+        uint32_t in_sample_num = data.size() / codec_->input_channels();
+        uint32_t output_samples = 0;
+        esp_ae_rate_cvt_get_max_out_sample_num(input_resampler_, in_sample_num, &output_samples);
+        auto resampled = std::vector<int16_t>(output_samples * codec_->input_channels());
+        uint32_t actual_output = output_samples;
+        esp_ae_rate_cvt_process(input_resampler_, (esp_ae_sample_t)data.data(), in_sample_num,
+                               (esp_ae_sample_t)resampled.data(), &actual_output);
+        resampled.resize(actual_output * codec_->input_channels());
+        data = std::move(resampled);
     }
-
-    /* Update the last input time */
-    last_input_time_ = std::chrono::steady_clock::now();
-    debug_statistics_.input_count++;
 
 #if CONFIG_USE_AUDIO_DEBUGGER
     // 音频调试：发送原始音频数据
@@ -386,13 +391,23 @@ void AudioService::AudioOutputTask() {
         audio_queue_cv_.notify_all();
         lock.unlock();
 
-        if (!codec_->output_enabled()) {
-            esp_timer_stop(audio_power_timer_);
-            esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
-            codec_->EnableOutput(true);
+        {
+            std::unique_lock<std::mutex> power(audio_power_mutex_);
+            if (!service_stopped_) {
+                if (!codec_->output_enabled()) {
+                    esp_timer_stop(audio_power_timer_);
+                    esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
+                    codec_->EnableOutput(true);
+                }
+                ++output_writes_;
+                power.unlock();
+                codec_->OutputData(task->pcm);
+                power.lock();
+                --output_writes_;
+                last_output_time_ = std::chrono::steady_clock::now();
+                ++debug_statistics_.playback_count;
+            }
         }
-
-        codec_->OutputData(task->pcm);
 
 // The audio task exclusively owns the partial window and beat history.
 if ((task->spectrum_epoch & 1u) && task->spectrum_epoch == spectrum_epoch_.load()) {
@@ -523,10 +538,6 @@ if ((task->spectrum_epoch & 1u) && task->spectrum_epoch == spectrum_epoch_.load(
 
     }
 }
-
-        /* Update the last output time */
-        last_output_time_ = std::chrono::steady_clock::now();
-        debug_statistics_.playback_count++;
 
         // Dequeuing a packet frees space, but the turn ends only after output.
         lock.lock();
@@ -915,12 +926,7 @@ void AudioService::SetCallbacks(AudioServiceCallbacks& callbacks) {
 
 void AudioService::PlaySound(const std::string_view& ogg) {
     if (service_stopped_) return;
-    if (!codec_->output_enabled()) {
-        esp_timer_stop(audio_power_timer_);
-        esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
-        codec_->EnableOutput(true);
-    }
-
+    // The playback worker enables TX when it has a decoded packet to write.
     const auto* buf = reinterpret_cast<const uint8_t*>(ogg.data());
     size_t size = ogg.size();
 
@@ -970,10 +976,14 @@ void AudioService::ResetDecoder() {
 }
 
 void AudioService::CheckAndUpdateAudioPowerState() {
+    // The ESP timer task must not wait on an I2S write. The selected codec
+    // also takes its TX write lock when changing RX power.
+    std::unique_lock<std::mutex> power(audio_power_mutex_, std::try_to_lock);
+    if (!power || service_stopped_ || output_writes_) return;
     auto now = std::chrono::steady_clock::now();
     auto input_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_input_time_).count();
     auto output_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_output_time_).count();
-    if (input_elapsed > AUDIO_POWER_TIMEOUT_MS && codec_->input_enabled()) {
+    if (!input_reads_ && input_elapsed > AUDIO_POWER_TIMEOUT_MS && codec_->input_enabled()) {
         codec_->EnableInput(false);
     }
     if (output_elapsed > AUDIO_POWER_TIMEOUT_MS && codec_->output_enabled()) {

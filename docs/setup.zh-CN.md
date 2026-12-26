@@ -4,7 +4,7 @@
 
 [工程结构](#structure) · [硬件](#hardware) · [WROOM](#wroom) · [S3](#s3) · [Jetson](#jetson) · [操作检查](#operation) · [排查](#troubleshooting)
 
-验证包括 34 组 WebAssembly 测试、AFE 监听轮次切换、TTS 时序与唤醒片段异常恢复测试、WROOM 固件构建及 S3 的 12 个源文件编译。
+验证包括 34 组 WebAssembly 测试、AFE 监听轮次切换、I²S 空闲关停、TTS 时序与唤醒片段异常恢复测试。WROOM 和 S3 固件均已完成构建。S3 使用 ESP-IDF v5.5.4、`bread-compact-wifi` 板型、本地 `sdkconfig` 和已安装的依赖。
 
 <a id="structure"></a>
 

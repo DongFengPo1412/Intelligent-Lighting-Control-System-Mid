@@ -21,7 +21,7 @@ These notes primarily follow current repository source. Course demonstrations, d
 | Games/phone | [GameEngine.h](../esp32-wroom-32-arduino/GameEngine.h), [BlinkerManager.h](../esp32-wroom-32-arduino/BlinkerManager.h) | Snake, Tetris, scores up to 9999, six button callbacks. |
 | Vision | [run_gesture2.py](../jetson-nano-py36/run_gesture2.py), [face_system_cn.py](../jetson-nano-py36/face_system_cn.py) | Separate gesture and face-enrollment programs emitting UART mode numbers. |
 
-The maintained repository uses the single 16×16 mapping and includes protocol, silence-decay and game-boundary fixes. A complete WROOM build has passed; S3 has not been fully built, and neither maintained firmware has been reflashed or hardware-tested. Course photographs and the desktop LightSystem3 copy record the historical four-tile hardware and do not validate the single-panel revision.
+The maintained firmware uses the single 16×16 mapping and includes fixes for the protocol, silence decay and game boundaries. Course photographs and the local `LightSystem3` copy document the earlier four-tile hardware. Build results below apply to the current firmware.
 
 Reproduce each vision program from the current repository. Compare older py36 and LightSystem1/3 copies by version rather than using them to overwrite maintained files. The S3 tree includes upstream XiaoZhi boards/examples whose presence does not establish prototype support. Nested upstream READMEs do not replace this project’s deployment conditions.
 
@@ -36,6 +36,8 @@ Reproduce each vision program from the current repository. Compare older py36 an
 WROOM mode 16 displays a yellow smile, but no automatic `16` transmission was found in the S3 wake path, so automatic matrix wake feedback is not established. The S3 tool maps arguments 15/16 to 15 and rejects 17/18; the receiver permits only 0–16 and 19–22. Commented A2DP/`play_online_music` code is not a working Bluetooth-speaker feature.
 
 The S3 passes a 200 ms timeout directly to the ESP-IDF I²S read function. The capture task records the session ID before reading the microphone. The audio front end (AFE) checks it under the input buffer lock, so a quick release and press cannot carry samples from a pending read into the next turn. When listening resumes, the AFE discards any partial frame from the previous turn and resets voice activity detection. Each frame holds 960 samples at 16 kHz (60 ms). Stopping the processor invalidates the current session. The worker clears its partial frame on the next turn. It checks the session after fetching audio and again after waiting for encoder queue space. A full audio service shutdown also clears pending outbound audio and timestamps.
+
+The audio service checks for idle channels once a second with a 15-second threshold. It uses one mutex for channel activation, tracking transfers and updating activity timestamps. It releases the mutex while waiting for I²S data. The timer skips a check if the mutex is busy or a write is in progress and keeps RX enabled during reads. Duplex mode also retains the TX clock while RX is active. [Host tests](../tests/test_tts.py) trigger an idle check just before the first write and cover reactivation, continuous playback and shutdown after a failed read.
 
 Wake word detection uses a separate session ID. The S3 checks it before accepting microphone data and again when an asynchronous AFE result returns. A stop or restart invalidates pending detections. The main loop consumes each detection once. A wake event cannot switch a push-to-talk session to automatic listening.
 
@@ -173,7 +175,7 @@ With one-digit beat and bands 0–15, valid spectrum text occupies roughly 36–
 
 ## Validation scope, known issues, and further work
 
-Verification includes 34 WebAssembly checks, AFE turn boundaries, TTS sequencing and wake clip recovery tests, a WROOM firmware build and compilation of twelve S3 source files.
+Verification includes 34 WebAssembly checks and tests of AFE turn boundaries, I²S idle shutdown, TTS sequencing and wake clip recovery. Both WROOM and S3 firmware builds passed. The S3 build used ESP-IDF v5.5.4, the `bread-compact-wifi` board profile, a local `sdkconfig` and locally installed dependencies.
 
 | Area | Current implementation or limit | Validation boundary |
 | :--- | :--- | :--- |
@@ -181,11 +183,11 @@ Verification includes 34 WebAssembly checks, AFE turn boundaries, TTS sequencing
 | Music exit/stale input | Explicit valid modes exit music; decay continues after 500 ms without input. | No board-to-board test. |
 | Pins | S3 TX17→WROOM RX16; reverse UART disabled. | Disconnect the old reverse wire; GPIO18 belongs to the lamp controller. |
 | Panel revision | Current single-panel mapping differs from historical tiled photographs. | No physical panel validation. |
-| S3 environment | IDF>=5.5.2; sdkconfig, lock and managed_components are untracked. | No full S3 build; clean-clone setup/assets remain required. |
+| S3 environment | ESP-IDF >=5.5.2 is required. `sdkconfig`, `dependencies.lock` and `managed_components` are untracked. | The local build produced `xiaozhi.bin`. A fresh clone requires dependencies, configuration and assets. |
 | Games | Food placement, growth, turning and immediate restarts | Tests cover the score digits and both restart paths. |
 | Vision | Scripts still share camera/serial; face samples/models are not distributed. | No unified arbitration or new recognition results. |
 
-Previous precise latency, 100% delivery, 0% accidental switching, endurance testing, electrical isolation, a rated 3 A supply and nanosecond mapping lack reproducible records and are not claimed. Next steps are the S3 build and actual board configuration, followed by recorded panel version, UART wiring, input cases, timing and recognition trials. Library capabilities are not project benchmarks.
+Previous precise latency, 100% delivery, 0% accidental switching, endurance testing, electrical isolation, a rated 3 A supply and nanosecond mapping lack reproducible records and are not claimed. Next, verify the board configuration and record the panel revision, UART wiring, test inputs, timing and recognition trials. Library capabilities are not project benchmarks.
 
 Course slides list Liu, Zhang, and Yang with broad roles; Bluetooth, enclosure, and module descriptions do not fully match the current implementation. This document covers team work, with individual module authorship still requiring confirmation. Third-party framework capabilities are not individual original research.
 

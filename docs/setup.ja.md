@@ -4,7 +4,7 @@
 
 [構成](#structure) · [ハードウェア](#hardware) · [WROOM](#wroom) · [S3](#s3) · [Jetson](#jetson) · [操作確認](#operation) · [問題の切分け](#troubleshooting)
 
-WebAssembly のテスト 34 件、AFE の音声入力再開、TTS の処理順序とウェイクワード音声のエンコード失敗からの復旧テスト、WROOM ファームウェアのビルド、S3 のソースファイル 12 本のコンパイルを実施しました。
+WebAssembly のテスト 34 件に加え、AFE の音声入力再開、I²S のアイドル時の停止、TTS の処理順序、ウェイクワード音声のエンコード失敗からの復旧を確認しました。WROOM と S3 のファームウェアはどちらもビルドに成功しました。S3 では ESP-IDF v5.5.4、ボード設定 `bread-compact-wifi`、ローカルの `sdkconfig` と導入済みの依存コンポーネントを使用しました。
 
 <a id="structure"></a>
 

@@ -199,6 +199,10 @@ private:
     bool decoding_ = false;
     bool playing_ = false;  // Protected by audio_queue_mutex_ through PCM and FFT output.
 
+    // Power transitions and activity are synchronized, never the blocking I/O itself.
+    std::mutex audio_power_mutex_;
+    unsigned input_reads_ = 0;
+    unsigned output_writes_ = 0;
     esp_timer_handle_t audio_power_timer_ = nullptr;
     std::chrono::steady_clock::time_point last_input_time_;
     std::chrono::steady_clock::time_point last_output_time_;

@@ -12,7 +12,7 @@ Building on [Basic](https://github.com/DongFengPo1412/Intelligent-Lighting-Contr
 
 ![Course prototype with two ESP32 boards, speaker, and tiled panels](docs/images/hardware_overview.jpg)
 
-The photograph documents historical four-panel hardware. Current source maps one row-serpentine 16×16 panel. The revised WROOM firmware has been built; S3 has not received a full build, and neither has been reflashed or tested on the panel.
+The course photograph shows four 8×8 tiles. The current firmware maps a single 16×16 panel in serpentine rows. Both WROOM and S3 firmware builds passed locally.
 
 ## System architecture
 
@@ -61,7 +61,7 @@ Equations, band boundaries, game details, and protocol issues are in the [techni
 
 [Watch the course demonstration](https://www.bilibili.com/video/BV192GR6kEHy). These images and video illustrate the course prototype; they do not establish FFT latency, recognition accuracy, or performance of the current single-panel revision. Vision frames are included in the [technical notes](docs/technical-notes.en.md#vision).
 
-Verification includes 34 WebAssembly checks, [task startup, Wi-Fi setup recording, activation retries, push-to-talk, wake word, AFE turn boundaries, TTS sequencing, sample-rate recovery and Opus encoder retry tests](tests/test_tts.py), a WROOM firmware build and compilation of twelve S3 source files.
+Verification includes 34 WebAssembly checks, [task startup, Wi-Fi setup recording, activation retries, push-to-talk, wake word, AFE turn boundaries, I²S idle shutdown, TTS sequencing, sample-rate recovery and Opus encoder retry tests](tests/test_tts.py). Both WROOM and S3 firmware builds passed. The S3 build used ESP-IDF v5.5.4, the `bread-compact-wifi` board profile, a local `sdkconfig` and locally installed dependencies.
 
 ## Quick start
 
@@ -76,7 +76,7 @@ Commands, configuration snippets, keys, and prerequisites are in [setup and oper
 
 This is a team course project maintained by **Chaoran Liu / 刘超然**. Course slides list Liu, Zichen Zhang / 张子琛, and Like Yang / 杨立科, but do not establish individual authorship of each module. The software is not attributed entirely to one person.
 
-Next complete the S3 build, confirm physical Flash/partitioning, panel layout and UART wiring, and validate the different phone/UART switching policies. Silence frames, protocol validation and covered game boundaries are repaired; offline checks still do not replace hardware acceptance.
+Next, check Flash capacity, partitioning, panel layout and UART wiring on the target hardware, then verify the different mode-switching policies for phone and UART input. Offline tests cover silence frames, protocol validation and game boundaries.
 
 [Technical notes](docs/technical-notes.en.md) · [Setup](docs/setup.en.md) · [Basic](https://github.com/DongFengPo1412/Intelligent-Lighting-Control-System-Basic) · [Pro](https://github.com/DongFengPo1412/Intelligent-Lighting-Control-System-Pro)
 
@@ -92,7 +92,7 @@ The S3 starts audio only when the input, output and Opus tasks and the power tim
 
 When a setup recording reaches its limit, the S3 exits the test after playback without another BOOT press. On exit, the S3 starts activation if Wi-Fi is connected. If the activation task cannot start, the S3 retries twice on successive clock ticks, then prompts the user to reconnect or restart.
 
-The S3 uses a 200 ms timeout for I²S microphone reads. When listening resumes, the audio front end (AFE) discards late samples and partial frames from the previous turn and resets voice activity detection. Each frame holds 960 samples at 16 kHz (60 ms).
+The S3 uses a 200 ms timeout for I²S microphone reads. When listening resumes, the audio front end (AFE) discards late samples and partial frames from the previous turn and resets voice activity detection. Each frame holds 960 samples at 16 kHz (60 ms). The S3 can shut down audio channels after more than 15 seconds of inactivity. It enables the required channel before capture or playback and keeps it active until the transfer finishes.
 
 The S3 drops late wake word samples and AFE detection results after a restart. Push-to-talk takes priority when a button event and a wake word arrive together. Releasing the push-to-talk button before the audio channel opens cancels manual listening. During manual listening, releasing the button discards unsent audio before the stop command. The S3 can wake on a new or reused channel. If opening the channel fails, it returns to standby and resumes wake word detection. If the AFE or Custom wake word detector cannot start its encoder or encode a valid Opus frame, the S3 stops sending that clip and proceeds with the wake notification. The next wake uses fresh audio.
 
