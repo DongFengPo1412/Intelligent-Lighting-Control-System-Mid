@@ -191,7 +191,7 @@ void Application::Run() {
     while (true) {
         auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE, portMAX_DELAY);
 
-        if (bits & MAIN_EVENT_ERROR) {
+        if ((bits & MAIN_EVENT_ERROR) && audio_service_.IsRunning()) {
             SetDeviceState(kDeviceStateIdle);
             Alert(Lang::Strings::ERROR, last_error_message_.c_str(), "circle_xmark", Lang::Sounds::OGG_EXCLAMATION);
         }
@@ -467,10 +467,11 @@ void Application::CheckNewVersion() {
         retry_delay = 10; // Reset retry delay
 
         if (ota_->HasNewVersion()) {
-            if (UpgradeFirmware(ota_->GetFirmwareUrl(), ota_->GetFirmwareVersion())) {
+            if (UpgradeFirmware(ota_->GetFirmwareUrl(), ota_->GetFirmwareVersion(), true)) {
                 return; // This line will never be reached after reboot
             }
-            // If upgrade failed, continue to normal operation
+            // Only continue activation after the audio service has recovered.
+            if (!audio_service_.IsRunning()) return;
         }
 
         // No new version, mark the current version as valid
@@ -555,7 +556,9 @@ void Application::InitializeProtocol() {
     
     protocol_->OnAudioChannelClosed([this, &board]() {
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
-        Schedule([this]() {
+        Schedule([this, request = channel_request_.load()]() {
+            // A delayed close must not cancel a newer connection or hide a failed restart.
+            if (request != channel_request_ || !audio_service_.IsRunning()) return;
             auto display = Board::GetInstance().GetDisplay();
             display->SetChatMessage("system", "");
             SetDeviceState(kDeviceStateIdle);
@@ -1017,12 +1020,20 @@ void Application::Reboot() {
     esp_restart();
 }
 
-bool Application::UpgradeFirmware(const std::string& url, const std::string& version) {
+bool Application::UpgradeFirmware(const std::string& url, const std::string& version, bool during_activation) {
     auto& board = Board::GetInstance();
     auto display = board.GetDisplay();
 
     std::string upgrade_url = url;
     std::string version_info = version.empty() ? "(Manual upgrade)" : version;
+
+    // A live conversation must pass through Idle before entering Upgrading.
+    auto state = GetDeviceState();
+    if (!during_activation && (state == kDeviceStateConnecting ||
+            state == kDeviceStateListening || state == kDeviceStateSpeaking)) {
+        if (!SetDeviceState(kDeviceStateIdle)) return false;
+    }
+    if (!SetDeviceState(kDeviceStateUpgrading)) return false;
 
     // Close audio channel if it's open
     if (protocol_ && protocol_->IsAudioChannelOpened()) {
@@ -1034,8 +1045,6 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
     Alert(Lang::Strings::OTA_UPGRADE, Lang::Strings::UPGRADING, "download", Lang::Sounds::OGG_UPGRADE);
     vTaskDelay(pdMS_TO_TICKS(3000));
 
-    SetDeviceState(kDeviceStateUpgrading);
-
     std::string message = std::string(Lang::Strings::NEW_VERSION) + version_info;
     display->SetChatMessage("system", message.c_str());
 
@@ -1043,9 +1052,14 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
     audio_service_.Stop();
     vTaskDelay(pdMS_TO_TICKS(1000));
 
-    bool upgrade_success = Ota::Upgrade(upgrade_url, [this, display](int progress, size_t speed) {
+    bool upgrade_success = Ota::Upgrade(upgrade_url, [this, display, during_activation](int progress, size_t speed) {
         char buffer[32];
-        snprintf(buffer, sizeof(buffer), "%d%% %uKB/s", progress, speed / 1024);
+        snprintf(buffer, sizeof(buffer), "%d%% %zuKB/s", progress, speed / 1024);
+        // MCP already runs on the main loop. Queued progress would overwrite the result.
+        if (!during_activation) {
+            display->SetChatMessage("system", buffer);
+            return;
+        }
         Schedule([display, message = std::string(buffer)]() {
             display->SetChatMessage("system", message.c_str());
         });
@@ -1061,6 +1075,9 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
         }
         Alert(Lang::Strings::ERROR, Lang::Strings::UPGRADE_FAILED, "circle_xmark", Lang::Sounds::OGG_EXCLAMATION);
         vTaskDelay(pdMS_TO_TICKS(3000));
+        // MQTT can deliver an MCP request with no audio channel to close.
+        // Startup instead reaches Idle through HandleActivationDoneEvent.
+        if (!during_activation) SetDeviceState(kDeviceStateIdle);
         return false;
     } else {
         // Upgrade success, reboot immediately

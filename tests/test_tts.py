@@ -590,18 +590,39 @@ def listening_fixture():
 #include <string>
 
 namespace listening {
+#define vTaskDelay(...)
 #define ESP_LOGI(...)
 #define ESP_LOGE(...)
 #define CONFIG_SEND_WAKE_WORD_DATA 1
 ''' + (main / 'device_state.h').read_text(encoding='utf-8') + '''
 enum ListeningMode ''' + block(protocol, 'enum ListeningMode') + r''';
 enum { kAbortReasonNone, kAbortReasonWakeWordDetected };
-namespace Lang { namespace Strings { constexpr auto ERROR="error"; } namespace Sounds { int OGG_POPUP; } }
+namespace Lang {
+namespace Strings {
+constexpr auto ERROR="error", OTA_UPGRADE="ota", UPGRADING="upgrading",
+               NEW_VERSION="version", UPGRADE_FAILED="failed";
+}
+namespace Sounds { int OGG_POPUP, OGG_UPGRADE, OGG_EXCLAMATION; }
+}
+enum class PowerSaveLevel { PERFORMANCE, LOW_POWER };
+struct Board {
+    static Board& GetInstance() { static Board board; return board; }
+    Board* GetDisplay() { return this; }
+    std::string message;
+    void SetChatMessage(const char*, const char* text) { message=text; }
+    void SetPowerSaveLevel(PowerSaveLevel) {}
+};
+struct Ota {
+    static bool Upgrade(const std::string&, std::function<void(int,size_t)> progress) {
+        progress(51,2048);
+        return false;
+    }
+};
 struct Protocol {
     bool open=false, succeed=true;
     int opens=0, stops=0, detected=0;
-    std::function<void()> during_open, before_stop;
-    void CloseAudioChannel() { open=false; }
+    std::function<void()> during_open, before_stop, on_close;
+    void CloseAudioChannel() { open=false; if (on_close) on_close(); }
     bool IsAudioChannelOpened() { return open; }
     bool OpenAudioChannel() {
         ++opens;
@@ -616,7 +637,10 @@ struct Protocol {
     void SendWakeWordDetected(const std::string& word) { assert(word=="test"); ++detected; }
 };
 struct Audio {
-    bool enabled=false;
+    bool enabled=false, running=true, restart=true;
+    void Stop() { enabled=processing=running=false; }
+    bool Start() { return running=restart; }
+    bool IsRunning() { return running; }
     int encoded=0;
     bool processing=false, testing=false, playing=false;
     bool IsIdle() { return !testing && !playing; }
@@ -652,7 +676,17 @@ struct App {
     std::atomic<bool> network_connected_{false}, activation_running_{false};
     unsigned activation_failures_=0;
     int attempts=0, fail_count=0, alerts=0;
-    void Alert(const char*, const char*) { ++alerts; }
+    void Alert(const char*, const char* text, const char* = "", int = 0) {
+        ++alerts;
+        Board::GetInstance().SetChatMessage("system",text);
+    }
+    void Reboot() { assert(false); }
+    bool UpgradeFirmware(const std::string& url, const std::string& version="", bool during_activation=false)
+        ''' + block(app,'bool Application::UpgradeFirmware(') + r'''
+    void installCloseHandler() {
+        auto& board=Board::GetInstance();
+        channel.on_close=[this,&board]() ''' + block(app,'protocol_->OnAudioChannelClosed(') + r''';
+    }
     void ActivationTask() {}
     static void vTaskDelete(void*) {}
     int xTaskCreate(void(*)(void*),const char*,int,void*,int,void*) {
@@ -703,6 +737,40 @@ struct App {
     ) + r'''
 };
 void check() {
+    // MQTT can receive the tool request without an audio channel. With a channel,
+    // its queued close can run after the next listening request.
+    for (bool opened : {false,true}) {
+        for (bool manual : {false,true}) {
+            App ota;
+            ota.installCloseHandler();
+            ota.channel.open=opened;
+            ota.state=opened ? kDeviceStateListening : kDeviceStateIdle;
+            assert(!ota.UpgradeFirmware("test"));
+            assert(ota.state==kDeviceStateIdle && ota.audio_service_.enabled);
+            assert(!ota.channel.open && ota.audio_service_.running);
+            if (manual) ota.StartListening();
+            else ota.event_group_|=App::MAIN_EVENT_TOGGLE_CHAT;
+            ota.batch();
+            ota.drain();
+            assert(ota.state==kDeviceStateListening && ota.channel.opens==1);
+        }
+        App stopped;
+        stopped.installCloseHandler();
+        stopped.channel.open=opened;
+        stopped.audio_service_.restart=false;
+        assert(!stopped.UpgradeFirmware("test"));
+        stopped.drain();
+        assert(stopped.state!=kDeviceStateIdle && !stopped.audio_service_.running);
+        assert(Board::GetInstance().message=="Audio service failed to restart");
+    }
+    // A startup check still has protocol activation to do before entering Idle.
+    App startup;
+    startup.protocol_=nullptr;
+    startup.state=kDeviceStateActivating;
+    assert(!startup.UpgradeFirmware("test","v2",true));
+    startup.drain();
+    assert(startup.state!=kDeviceStateIdle && startup.audio_service_.running);
+    assert(!startup.audio_service_.enabled);
     for (bool opened : {true,false}) {
         App both;
         both.channel.open=opened;
@@ -894,6 +962,7 @@ void check() {
 #undef ESP_LOGI
 #undef ESP_LOGE
 #undef CONFIG_SEND_WAKE_WORD_DATA
+#undef vTaskDelay
 }
 '''
 
@@ -1635,4 +1704,4 @@ if __name__ == '__main__':
             flags = ['-std=c++20', '-pthread', str(src), '-o', str(exe)]
         subprocess.run([args.cxx, *flags], check=True, cwd=root)
         subprocess.run([exe], check=True, cwd=root, timeout=15)
-        print('PASS: MCP integer validation, wake input and callback isolation, manual priority, microphone timeout units, idle power transitions during I2S reads/writes, stale reads across restarts, setup recording and automatic exit, connection ordering, bounded activation retries, manual stop and encoder isolation, AFE turn boundaries, late fetch and queue admission, S3 task group and AFE startup rollback/retry, manual release and wake transitions, AFE/Custom wake clip errors and recovery, invalid TTS state, coalesced and split TTS turns, final playback windows, FFT failure recovery, stop/abort, decoder reset, sample-rate recovery, Opus encoder retry and bounded packet admission')
+        print('PASS: manual OTA recovery and startup separation, MCP integer validation, wake input and callback isolation, manual priority, microphone timeout units, idle power transitions during I2S reads/writes, stale reads across restarts, setup recording and automatic exit, connection ordering, bounded activation retries, manual stop and encoder isolation, AFE turn boundaries, late fetch and queue admission, S3 task group and AFE startup rollback/retry, manual release and wake transitions, AFE/Custom wake clip errors and recovery, invalid TTS state, coalesced and split TTS turns, final playback windows, FFT failure recovery, stop/abort, decoder reset, sample-rate recovery, Opus encoder retry and bounded packet admission')

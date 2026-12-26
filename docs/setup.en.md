@@ -152,6 +152,7 @@ Record board, firmware commit, panel revision, toolchain, inputs, logs, and obse
 | No faces or missing `cv2.face` | Supply local images and a contrib build; verify 100×100 grayscale crops and retraining. |
 | Camera/UART busy | Run face/gesture separately; inspect camera 0, service ownership, permissions, and shared ground. |
 | Voice answers without light change | Trace server result, MCP arguments, UART output, WROOM receipt, and suppression logic separately. |
+| Manual OTA update failed | If `Audio service failed to restart` appears, the S3 has not returned to standby. Check the audio task and timer startup logs. |
 
 The firmware sends a beat flag and sixteen bands in silence frames and validates spectrum field count/ranges before updating. After 500 ms without a valid frame, decay continues every 30 ms; zero input no longer forces a lit bottom row. Serial reception uses a fixed 96-byte buffer, discards oversized frames and frames containing NUL through the next delimiter, permits modes 0–16 and 19–22, and requires CR/LF from every sender. Explicit valid mode commands, including 0, can exit music immediately instead of being discarded by the old guard.
 

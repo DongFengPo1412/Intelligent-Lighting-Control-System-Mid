@@ -92,6 +92,8 @@ The S3 starts audio only when the input, output and Opus tasks and the power tim
 
 When a setup recording reaches its limit, the S3 exits the test after playback without another BOOT press. On exit, the S3 starts activation if Wi-Fi is connected. If the activation task cannot start, the S3 retries twice on successive clock ticks, then prompts the user to reconnect or restart.
 
+If a manual OTA update fails, the S3 returns to standby and re-enables wake-word detection once the audio service restarts. Updates at startup still follow the activation sequence.
+
 The S3 uses a 200 ms timeout for I²S microphone reads. When listening resumes, the audio front end (AFE) discards late samples and partial frames from the previous turn and resets voice activity detection. Each frame holds 960 samples at 16 kHz (60 ms). The S3 can shut down audio channels after more than 15 seconds of inactivity. It enables the required channel before capture or playback and keeps it active until the transfer finishes.
 
 The S3 drops late wake word samples and AFE detection results after a restart. Push-to-talk takes priority when a button event and a wake word arrive together. Releasing the push-to-talk button before the audio channel opens cancels manual listening. During manual listening, releasing the button discards unsent audio before the stop command. The S3 can wake on a new or reused channel. If opening the channel fails, it returns to standby and resumes wake word detection. If the AFE or Custom wake word detector cannot start its encoder or encode a valid Opus frame, the S3 stops sending that clip and proceeds with the wake notification. The next wake uses fresh audio.
