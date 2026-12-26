@@ -226,6 +226,13 @@ void Application::Run() {
             HandleStartListeningEvent();
         }
 
+        // A full setup clip stops recording without a button event. Let its
+        // playback drain before leaving the test and checking Wi-Fi again.
+        if ((bits & MAIN_EVENT_CLOCK_TICK) && GetDeviceState() == kDeviceStateAudioTesting &&
+            audio_service_.IsIdle()) {
+            SetDeviceState(kDeviceStateWifiConfiguring);
+        }
+
         // A connection can arrive before, during or after the recording test.
         if (bits & (MAIN_EVENT_NETWORK_CONNECTED | MAIN_EVENT_TOGGLE_CHAT |
                     MAIN_EVENT_STOP_LISTENING | MAIN_EVENT_CLOCK_TICK)) {

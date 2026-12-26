@@ -35,9 +35,9 @@ Reproduce each vision program from the current repository. Compare older py36 an
 
 WROOM mode 16 displays a yellow smile, but no automatic `16` transmission was found in the S3 wake path, so automatic matrix wake feedback is not established. The S3 tool maps arguments 15/16 to 15 and rejects 17/18; the receiver permits only 0–16 and 19–22. Commented A2DP/`play_online_music` code is not a working Bluetooth-speaker feature.
 
-When listening resumes, the S3 audio front end (AFE) discards any partial frame from the previous turn and resets voice activity detection. Each frame holds 960 samples at 16 kHz (60 ms). Stopping the processor invalidates the current session. The worker clears its partial frame on the next turn. It checks the session after fetching audio and again after waiting for encoder queue space. A full audio service shutdown also clears pending outbound audio and timestamps.
+The S3 passes a 200 ms timeout directly to the ESP-IDF I²S read function. The capture task records the session ID before reading the microphone. The audio front end (AFE) checks it under the input buffer lock, so a quick release and press cannot carry samples from a pending read into the next turn. When listening resumes, the AFE discards any partial frame from the previous turn and resets voice activity detection. Each frame holds 960 samples at 16 kHz (60 ms). Stopping the processor invalidates the current session. The worker clears its partial frame on the next turn. It checks the session after fetching audio and again after waiting for encoder queue space. A full audio service shutdown also clears pending outbound audio and timestamps.
 
-On release, the S3 stops voice processing, clears queued packets and timestamps, and rejects late Opus output from that turn. Setup recordings use a separate counter. The input task snapshots it before reading the microphone and checks it again after waiting for encoder space. The encoder checks it before adding a packet to the clip. On release or at the duration limit, only packets already in that clip go to playback.
+On release, the S3 stops voice processing, clears queued packets and timestamps, and rejects late Opus output from that turn. Setup recordings use a separate counter. The input task snapshots it before reading the microphone and checks it again after waiting for encoder space. The encoder checks it before adding a packet to the clip. On release or at the duration limit, only packets already in that clip go to playback. At the limit of 166 packets (60 ms each), the main loop checks on each timer tick that the playback queues have drained and decoding and output have finished. It then exits the test and starts activation if Wi-Fi is still connected.
 
 The main task handles TTS start, network audio and stop in queue order, with up to 40 audio packets awaiting dispatch. Outside real-time mode, the start callback pauses voice processing immediately. Even if the start and stop callbacks run in the same batch, automatic mode still waits for playback and calls `SendStartListening` once. Each turn resets the decoder and output resampler. A generation check prevents late decode results from the previous turn from entering the playback queue. The output task sets `playing_` as it removes a packet and clears it after PCM output and spectrum processing. On normal completion, automatic listening waits for both queues and any active decoding or playback to finish. On interruption, `AbortSpeaking` resets the decoder and clears both queues. A PCM write already in progress can finish.
 
@@ -169,7 +169,7 @@ With one-digit beat and bands 0–15, valid spectrum text occupies roughly 36–
 
 ## Validation scope, known issues, and further work
 
-Verification includes 34 WebAssembly checks, AFE turn boundaries, TTS sequencing and wake clip recovery tests, a WROOM firmware build and compilation of ten S3 source files.
+Verification includes 34 WebAssembly checks, AFE turn boundaries, TTS sequencing and wake clip recovery tests, a WROOM firmware build and compilation of twelve S3 source files.
 
 | Area | Current implementation or limit | Validation boundary |
 | :--- | :--- | :--- |

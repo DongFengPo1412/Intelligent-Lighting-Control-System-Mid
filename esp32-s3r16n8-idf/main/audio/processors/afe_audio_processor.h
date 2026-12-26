@@ -21,7 +21,7 @@ public:
     ~AfeAudioProcessor();
 
     void Initialize(AudioCodec* codec, int frame_duration_ms, srmodel_list_t* models_list) override;
-    void Feed(std::vector<int16_t>&& data) override;
+    void Feed(std::vector<int16_t>&& data, uint32_t session) override;
     void Start() override;
     void Stop() override;
     bool IsRunning() override;
@@ -42,7 +42,6 @@ private:
     bool is_speaking_ = false;
     std::vector<int16_t> input_buffer_;
     std::mutex input_buffer_mutex_;
-    std::atomic<uint32_t> session_{0};
     // Only AudioProcessorTask and its synchronous callbacks read this state.
     uint32_t output_session_ = 0;
     std::vector<int16_t> output_buffer_;

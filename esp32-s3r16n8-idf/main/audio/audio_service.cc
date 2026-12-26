@@ -337,14 +337,17 @@ void AudioService::AudioInputTask() {
 
         /* Feed the wake word and/or audio processor */
         if (bits & (AS_EVENT_WAKE_WORD_RUNNING | AS_EVENT_AUDIO_PROCESSOR_RUNNING)) {
+            // Stop/Start can finish while the microphone read is blocked.
+            const auto session = audio_processor_->InputSession();
+            const bool voice = (bits & AS_EVENT_AUDIO_PROCESSOR_RUNNING) && audio_processor_->IsRunning();
             int samples = 160; // 10ms
             std::vector<int16_t> data;
             if (ReadAudioData(data, 16000, samples)) {
                 if (bits & AS_EVENT_WAKE_WORD_RUNNING) {
                     wake_word_->Feed(data);
                 }
-                if (bits & AS_EVENT_AUDIO_PROCESSOR_RUNNING) {
-                    audio_processor_->Feed(std::move(data));
+                if (voice) {
+                    audio_processor_->Feed(std::move(data), session);
                 }
                 continue;
             }
@@ -932,7 +935,8 @@ void AudioService::PlaySound(const std::string_view& ogg) {
 
 bool AudioService::IsIdle() {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
-    return !decoding_ && !playing_ && audio_encode_queue_.empty() && audio_decode_queue_.empty() &&
+    return !(testing_epoch_ & 1u) && !decoding_ && !playing_ &&
+        audio_encode_queue_.empty() && audio_decode_queue_.empty() &&
         audio_playback_queue_.empty() && audio_testing_queue_.empty();
 }
 

@@ -9,9 +9,14 @@ void NoAudioProcessor::Initialize(AudioCodec* codec, int frame_duration_ms, srmo
     output_buffer_.reserve(frame_samples_);
 }
 
-void NoAudioProcessor::Feed(std::vector<int16_t>&& data) {
-    if (!is_running_ || !output_callback_) {
+void NoAudioProcessor::Feed(std::vector<int16_t>&& data, uint32_t session) {
+    if (!is_running_ || session != session_.load() || !output_callback_) {
         return;
+    }
+    // Only the capture task touches the partial frame, including on restart.
+    if (output_session_ != session) {
+        output_buffer_.clear();
+        output_session_ = session;
     }
 
     // Convert stereo to mono if needed
@@ -42,11 +47,15 @@ void NoAudioProcessor::Start() {
 
 void NoAudioProcessor::Stop() {
     is_running_ = false;
-    output_buffer_.clear();
+    ++session_;
 }
 
 bool NoAudioProcessor::IsRunning() {
     return is_running_;
+}
+
+bool NoAudioProcessor::IsCurrentOutput() {
+    return is_running_ && output_session_ == session_.load();
 }
 
 void NoAudioProcessor::OnOutput(std::function<void(std::vector<int16_t>&& data)> callback) {

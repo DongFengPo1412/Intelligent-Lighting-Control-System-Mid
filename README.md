@@ -61,7 +61,7 @@ Equations, band boundaries, game details, and protocol issues are in the [techni
 
 [Watch the course demonstration](https://www.bilibili.com/video/BV192GR6kEHy). These images and video illustrate the course prototype; they do not establish FFT latency, recognition accuracy, or performance of the current single-panel revision. Vision frames are included in the [technical notes](docs/technical-notes.en.md#vision).
 
-Verification includes 34 WebAssembly checks, [task startup, Wi-Fi setup recording, activation retries, push-to-talk, wake word, AFE turn boundaries, TTS sequencing, sample-rate recovery and Opus encoder retry tests](tests/test_tts.py), a WROOM firmware build and compilation of ten S3 source files.
+Verification includes 34 WebAssembly checks, [task startup, Wi-Fi setup recording, activation retries, push-to-talk, wake word, AFE turn boundaries, TTS sequencing, sample-rate recovery and Opus encoder retry tests](tests/test_tts.py), a WROOM firmware build and compilation of twelve S3 source files.
 
 ## Quick start
 
@@ -90,9 +90,9 @@ Connect S3 GPIO17 TX to WROOM GPIO16 RX with signal ground. Reverse UART is unus
 
 The S3 starts audio only when the input, output and Opus tasks and the power timer are ready. If an AFE task fails to start, the affected wake word or voice processing path stays inactive and retries the next time it is enabled.
 
-If Wi-Fi connects during a setup recording, the S3 starts activation when the test ends, provided it is still online. If the activation task cannot start, the S3 retries twice on successive clock ticks, then prompts the user to reconnect or restart.
+When a setup recording reaches its limit, the S3 exits the test after playback without another BOOT press. On exit, the S3 starts activation if Wi-Fi is connected. If the activation task cannot start, the S3 retries twice on successive clock ticks, then prompts the user to reconnect or restart.
 
-When listening resumes, the S3 audio front end (AFE) discards any partial frame from the previous turn and resets voice activity detection. Each frame holds 960 samples at 16 kHz (60 ms).
+The S3 uses a 200 ms timeout for I²S microphone reads. When listening resumes, the audio front end (AFE) discards late samples and partial frames from the previous turn and resets voice activity detection. Each frame holds 960 samples at 16 kHz (60 ms).
 
 Releasing the push-to-talk button before the audio channel opens cancels manual listening. During manual listening, releasing the button discards unsent audio before the stop command. The S3 can wake on a new or reused channel. If opening the channel fails, it returns to standby and resumes wake word detection. If the AFE or Custom wake word detector cannot start its encoder or encode a valid Opus frame, the S3 stops sending that clip and proceeds with the wake notification. The next wake uses fresh audio.
 

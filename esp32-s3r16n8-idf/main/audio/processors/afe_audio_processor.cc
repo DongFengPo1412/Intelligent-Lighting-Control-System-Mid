@@ -105,14 +105,14 @@ size_t AfeAudioProcessor::GetFeedSize() {
     return afe_iface_->get_feed_chunksize(afe_data_);
 }
 
-void AfeAudioProcessor::Feed(std::vector<int16_t>&& data) {
+void AfeAudioProcessor::Feed(std::vector<int16_t>&& data, uint32_t session) {
     if (afe_data_ == nullptr) {
         return;
     }
 
     std::lock_guard<std::mutex> lock(input_buffer_mutex_);
-    // Check running state inside lock to avoid TOCTOU race with Stop()
-    if (!IsRunning()) {
+    // Stop clears the buffer and invalidates outstanding reads under this lock.
+    if (!IsRunning() || session != session_.load()) {
         return;
     }
     input_buffer_.insert(input_buffer_.end(), data.begin(), data.end());

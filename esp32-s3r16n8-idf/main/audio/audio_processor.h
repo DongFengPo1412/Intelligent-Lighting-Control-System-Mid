@@ -1,6 +1,8 @@
 #ifndef AUDIO_PROCESSOR_H
 #define AUDIO_PROCESSOR_H
 
+#include <atomic>
+#include <cstdint>
 #include <string>
 #include <vector>
 #include <functional>
@@ -13,7 +15,8 @@ public:
     virtual ~AudioProcessor() = default;
     
     virtual void Initialize(AudioCodec* codec, int frame_duration_ms, srmodel_list_t* models_list) = 0;
-    virtual void Feed(std::vector<int16_t>&& data) = 0;
+    uint32_t InputSession() const { return session_.load(); }
+    virtual void Feed(std::vector<int16_t>&& data, uint32_t session) = 0;
     virtual void Start() = 0;
     virtual void Stop() = 0;
     virtual bool IsRunning() = 0;
@@ -23,6 +26,9 @@ public:
     virtual void OnVadStateChange(std::function<void(bool speaking)> callback) = 0;
     virtual size_t GetFeedSize() = 0;
     virtual void EnableDeviceAec(bool enable) = 0;
+
+protected:
+    std::atomic<uint32_t> session_{0};  // Stop invalidates reads already in progress.
 };
 
 #endif

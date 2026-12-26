@@ -4,7 +4,7 @@
 
 [Structure](#structure) · [Hardware](#hardware) · [WROOM](#wroom) · [S3](#s3) · [Jetson](#jetson) · [Operation checks](#operation) · [Troubleshooting](#troubleshooting)
 
-Verification includes 34 WebAssembly checks, AFE turn boundaries, TTS sequencing and wake clip recovery tests, a WROOM firmware build and compilation of ten S3 source files.
+Verification includes 34 WebAssembly checks, AFE turn boundaries, TTS sequencing and wake clip recovery tests, a WROOM firmware build and compilation of twelve S3 source files.
 
 <a id="structure"></a>
 

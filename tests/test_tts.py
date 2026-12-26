@@ -49,7 +49,7 @@ struct Playback {
     std::deque<int> audio_encode_queue_, audio_decode_queue_, audio_testing_queue_, timestamp_queue_;
     std::deque<std::unique_ptr<Frame>> audio_playback_queue_;
     bool decoding_=false, playing_=false, service_stopped_=false;
-    unsigned decoder_epoch_=0;
+    unsigned decoder_epoch_=0, testing_epoch_=0;
     std::atomic<unsigned> spectrum_epoch_{1};
     std::chrono::steady_clock::time_point last_output_time_;
     struct { int playback_count=0; } debug_statistics_;
@@ -87,6 +87,9 @@ struct Playback {
 void check_playback() {
     for (bool interrupt : {false,true}) {
         Playback player;
+        player.testing_epoch_=1;  // An empty recording queue can still be live.
+        assert(!player.IsIdle());
+        player.testing_epoch_=2;
         player.play_last(interrupt);
         assert(player.windows == (interrupt ? 0 : 2));
         assert(player.timestamp_queue_.size() == (interrupt ? 0 : 1));
@@ -194,6 +197,7 @@ void check_rates() {
 
 def encoder_fixture(audio):
     """Run the microphone encoder branch with a deterministic clock and SDK faults."""
+    limit = block(audio, 'if (audio_testing_queue_.size() >= AUDIO_TESTING_MAX_DURATION_MS')
     branch = audio.split('/* Encode the audio to send queue */', 1)[1]
     branch = branch[branch.index('auto packet ='):branch.index('lock.lock();')]
     return r'''
@@ -222,6 +226,13 @@ struct Encoder {
     struct { void notify_all() {} } audio_queue_cv_;
     void EnableAudioTesting(bool enable) ''' + block(audio, 'void AudioService::EnableAudioTesting(') + '''
     void FinishAudioTestingLocked() ''' + block(audio, 'void AudioService::FinishAudioTestingLocked(') + '''
+    void check_limit() {
+        std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+        do {
+            if (audio_testing_queue_.size() >= AUDIO_TESTING_MAX_DURATION_MS / OPUS_FRAME_DURATION_MS)
+                ''' + limit + '''
+        } while (false);
+    }
     std::function<void()> during_encode;
     struct { int encode_count = 0; } debug_statistics_;
     struct { void (*on_send_queue_available)() = nullptr; } callbacks_;
@@ -316,7 +327,9 @@ void check_encoder() {
     turns.EnableAudioTesting(true);
     clip.encode_epoch = turns.testing_epoch_;
     for (int i=0; i<180; ++i) turns.encode(&clip);
-    turns.EnableAudioTesting(false);
+    turns.check_limit();
+    assert(!(turns.testing_epoch_ & 1u) && !turns.event_group_);
+    turns.EnableAudioTesting(false);  // A late release must not replace the full clip.
     assert(turns.audio_decode_queue_.size()==AUDIO_TESTING_MAX_DURATION_MS / OPUS_FRAME_DURATION_MS);
 
     Encoder stopped;
@@ -515,7 +528,8 @@ struct Protocol {
 struct Audio {
     bool enabled=false;
     int encoded=0;
-    bool processing=false, testing=false;
+    bool processing=false, testing=false, playing=false;
+    bool IsIdle() { return !testing && !playing; }
     int pending=0;
     void EnableAudioTesting(bool enable) { testing=enable; }
     void EnableVoiceProcessing(bool enable) { processing=enable; if (!enable) pending=0; }
@@ -673,6 +687,28 @@ void check() {
             assert(setup.attempts==1);
         }
     }
+    for (bool online : {true,false}) {
+        App limit;
+        limit.state=kDeviceStateWifiConfiguring;
+        limit.event_group_|=App::MAIN_EVENT_TOGGLE_CHAT;
+        limit.batch();
+        auto tick=[&](){ limit.event_group_|=App::MAIN_EVENT_CLOCK_TICK; limit.batch(); };
+        limit.network(online);
+        tick();
+        assert(limit.state==kDeviceStateAudioTesting && limit.audio_service_.testing);
+        limit.audio_service_.testing=false;
+        limit.audio_service_.playing=true;
+        tick();
+        assert(limit.attempts==0 && limit.state==kDeviceStateAudioTesting);
+        limit.audio_service_.playing=false;
+        tick();
+        if (!online) {
+            assert(limit.attempts==0 && limit.state==kDeviceStateWifiConfiguring);
+            limit.network(true);
+        }
+        for (int i=0;i<30;++i) tick();
+        assert(limit.attempts==1 && limit.state==kDeviceStateActivating);
+    }
     App offline;
     offline.state=kDeviceStateStarting;
     offline.fail_count=1;
@@ -733,6 +769,10 @@ void check() {
 def voice_fixture(main, audio):
     """Run real AFE worker and queue admission across deterministic turn changes."""
     voice = (main / 'audio/processors/afe_audio_processor.cc').read_text(encoding='utf-8')
+    direct = (main / 'audio/processors/no_audio_processor.cc').read_text(encoding='utf-8')
+    codec = (main / 'audio/codecs/no_audio_codec.cc').read_text(encoding='utf-8')
+    capture = block(audio, 'void AudioService::AudioInputTask()')
+    capture = capture[capture.index('/* Feed the wake word'):capture.index('// Read timeout/')]
     return r"""
 #include <algorithm>
 namespace turns {
@@ -747,7 +787,9 @@ struct Reader {
     Packet last;
     std::function<void()> during_fetch;
     int get_fetch_chunksize(int*) { return 160; }
-    int get_feed_chunksize(int*) { return 160; }
+    int get_feed_chunksize(int*) { return 256; }
+    std::vector<int16_t> fed;
+    void feed(int*, int16_t* data) { fed.insert(fed.end(), data, data+256); }
     void reset_buffer(int*) { pending.clear(); }
     Packet* fetch_with_delay(int*, int ticks) {
         assert(ticks > 0);
@@ -758,12 +800,17 @@ struct Reader {
         return &last;
     }
 };
-struct Processor {
+struct Input {
+    std::atomic<uint32_t> session_{0};
+    uint32_t InputSession() { return session_.load(); }
+    struct { int input_channels() { return 1; } } codec, *codec_=&codec;
+};
+struct Processor : Input {
     Reader reader, *afe_iface_=&reader;
     int event_group_=1, *afe_data_=&event_group_, bits=0, frame_samples_=960;
     bool is_speaking_=false;
-    std::atomic<uint32_t> session_{0};
     uint32_t output_session_=0;
+    void Feed(std::vector<int16_t>&& data, uint32_t session) """ + block(voice,"void AfeAudioProcessor::Feed(") + """
     std::mutex input_buffer_mutex_;
     std::vector<int16_t> input_buffer_, output_buffer_;
     std::function<void(bool)> vad_state_change_callback_;
@@ -782,6 +829,54 @@ struct Processor {
         try { AudioProcessorTask(); } catch(int) {}
     }
 };
+struct Direct : Input {
+    bool is_running_=false;
+    int frame_samples_=256;
+    uint32_t output_session_=0;
+    std::vector<int16_t> output_buffer_, fed;
+    std::function<void(std::vector<int16_t>&&)> output_callback_=[this](auto&& frame){
+        assert(IsCurrentOutput());
+        fed=std::move(frame);
+    };
+    void Start() """ + block(direct,'void NoAudioProcessor::Start(') + """
+    void Stop() """ + block(direct,'void NoAudioProcessor::Stop(') + """
+    bool IsRunning() """ + block(direct,'bool NoAudioProcessor::IsRunning(') + """
+    bool IsCurrentOutput() """ + block(direct,'bool NoAudioProcessor::IsCurrentOutput(') + """
+    void Feed(std::vector<int16_t>&& data, uint32_t session) """ + block(direct,'void NoAudioProcessor::Feed(') + """
+};
+enum { AS_EVENT_AUDIO_PROCESSOR_RUNNING=1, AS_EVENT_WAKE_WORD_RUNNING=2 };
+template<class ProcessorType> struct Capture {
+    ProcessorType* audio_processor_;
+    struct { void Feed(const std::vector<int16_t>&) {} } wake, *wake_word_=&wake;
+    int value=11;
+    std::function<void()> during_read;
+    bool ReadAudioData(std::vector<int16_t>& data,int rate,int samples) {
+        assert(rate==16000 && samples==160);
+        data.assign(samples,value);
+        if (during_read) during_read();
+        return true;
+    }
+    void read() {
+        int bits=AS_EVENT_AUDIO_PROCESSOR_RUNNING;
+        do { """ + capture + """ } while(false);
+    }
+};
+template<class Backend> void check_input(Backend& processor, std::vector<int16_t>& fed) {
+    Capture<Backend> mic{&processor};
+    processor.Start();
+    mic.read();  // partial frame
+    mic.during_read = [&](){ processor.Stop(); };
+    mic.read();
+    processor.Start();
+    mic.during_read = [&](){ processor.Stop(); processor.Start(); };
+    mic.read();  // read began before Stop, but returned after Start
+    mic.during_read = nullptr;
+    mic.value=22;
+    mic.read();
+    assert(fed.empty());
+    mic.read();
+    assert(fed==std::vector<int16_t>(256,22));
+}
 struct AudioTask {int type, timestamp; uint32_t encode_epoch=0; std::vector<int16_t> pcm;};
 struct Queue {
     Processor* audio_processor_;
@@ -801,6 +896,10 @@ struct Queue {
     void submit(int type, std::vector<int16_t>&& pcm, uint32_t testing_epoch=0) """ + block(audio,'void AudioService::PushTaskToEncodeQueue(') + """
 };
 void check() {
+    Processor afe;
+    Direct direct;
+    check_input(afe,afe.reader.fed);
+    check_input(direct,direct.fed);
     for (int n : {160,256,320,480,512,800,960}) {
         Processor p;
         int starts=0, ends=0, frames=0;
@@ -856,6 +955,17 @@ void check() {
 }
 #undef ESP_LOGI
 #undef ESP_LOGW
+#undef pdMS_TO_TICKS
+#define pdMS_TO_TICKS(ms) ((ms)*hz/1000)
+struct Mic {
+    int hz, rx_handle_=0;
+    enum { ESP_OK=0 };
+    int i2s_channel_read(int, void*, size_t, size_t*, uint32_t timeout_ms) {
+        assert(timeout_ms==200 && pdMS_TO_TICKS(timeout_ms)==hz/5);
+        return -1;
+    }
+    int Read(int16_t* dest, int samples) """ + block(codec,'int NoAudioCodec::Read(') + """
+};
 #undef pdMS_TO_TICKS
 }
 """
@@ -1182,6 +1292,11 @@ struct App {
 int main() {
     startup::check();
     turns::check();
+    for (int hz : {100,1000}) {
+        turns::Mic mic{hz};
+        int16_t sample=0;
+        assert(mic.Read(&sample,1)==0);
+    }
     listening::check();
     check_playback();
     check_rates();
@@ -1293,4 +1408,4 @@ if __name__ == '__main__':
             flags = ['-std=c++20', '-pthread', str(src), '-o', str(exe)]
         subprocess.run([args.cxx, *flags], check=True, cwd=root)
         subprocess.run([exe], check=True, cwd=root, timeout=15)
-        print('PASS: setup recording, connection ordering, bounded activation retries, manual stop and encoder isolation, AFE turn boundaries, late fetch and queue admission, S3 task group and AFE startup rollback/retry, manual release and wake transitions, AFE/Custom wake clip errors and recovery, invalid TTS state, coalesced and split TTS turns, final playback windows, stop/abort, decoder reset, sample-rate recovery, Opus encoder retry and bounded packet admission')
+        print('PASS: microphone timeout units, stale reads across restarts, setup recording and automatic exit, connection ordering, bounded activation retries, manual stop and encoder isolation, AFE turn boundaries, late fetch and queue admission, S3 task group and AFE startup rollback/retry, manual release and wake transitions, AFE/Custom wake clip errors and recovery, invalid TTS state, coalesced and split TTS turns, final playback windows, stop/abort, decoder reset, sample-rate recovery, Opus encoder retry and bounded packet admission')
