@@ -1571,6 +1571,7 @@ struct App {
     bool changed = false, play_popup_on_listening_ = false;
     Audio audio_service_;
     std::atomic<unsigned> scheduled_audio_{0}, audio_generation_{0};
+    std::atomic<bool> manual_listening_requested_{false};
     bool aborted_ = false;
     std::deque<std::function<void()>> fifo;
     void Schedule(std::function<void()> f) { fifo.push_back(std::move(f)); }
@@ -1607,6 +1608,7 @@ struct App {
     void incoming(std::unique_ptr<AudioStreamPacket> packet) ''' + block(app,'protocol_->OnIncomingAudio(') + '''
     void AbortSpeaking(int reason) ''' + block(app,'void Application::AbortSpeaking(') + '''
     void send(int value) { incoming(std::make_unique<int>(value)); }
+    void SetListeningMode(int mode) ''' + block(app,'void Application::SetListeningMode(') + '''
 };
 int main() {
     startup::check();
@@ -1664,6 +1666,36 @@ int main() {
     assert(manual.state==kDeviceStateSpeaking && manual.audio_service_.audio_decode_queue_.size()==1);
     manual.stop(); manual.drain();
     assert(manual.state==kDeviceStateIdle && !manual.remote.starts);
+
+    // Run() processes a new press before scheduled replies. The listening
+    // state event (which actually starts the mic) can run one batch later.
+    for (bool already_recording : {false, true}) {
+        for (bool split : {false, true}) {
+            App held;
+            held.state=kDeviceStateIdle;
+            held.audio_service_.running=false;
+            if (!already_recording) held.start();
+            held.manual_listening_requested_=true;
+            held.SetListeningMode(kListeningModeManualStop);
+            if (already_recording) { held.dispatch(); held.start(); }
+            held.message(&held.tts, &sentence, &old_line);
+            held.send(1);
+            if (split) { held.drain(); held.dispatch(); }
+            held.stop(); held.drain(); held.dispatch();
+            assert(held.state==kDeviceStateListening && held.audio_service_.running);
+            assert(held.remote.starts==1 && !held.audio_service_.stops);
+            assert(held.screen.last.empty() && held.audio_service_.audio_decode_queue_.empty());
+
+            // Release still permits a reply without opening a new channel.
+            held.manual_listening_requested_=false;
+            held.audio_service_.EnableVoiceProcessing(false);
+            held.SetDeviceState(kDeviceStateIdle);
+            held.start(); held.send(2); held.drain();
+            assert(held.state==kDeviceStateSpeaking && held.audio_service_.audio_decode_queue_.size()==1);
+            held.stop(); held.drain();
+            assert(held.state==kDeviceStateIdle);
+        }
+    }
 
     App guarded;
     const Field wrong_type{false, "start"}, number{false, nullptr}, valid{true, "start"};

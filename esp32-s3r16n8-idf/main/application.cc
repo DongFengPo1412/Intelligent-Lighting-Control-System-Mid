@@ -583,6 +583,10 @@ void Application::InitializeProtocol() {
             // The main task may close or replace a channel before this FIFO drains.
             // Manual release can leave it open in Idle for a valid reply.
             auto current = [this, generation = audio_generation_.load()] {
+                // A new push-to-talk turn can reuse the same channel. Check at
+                // dispatch, after button events, so a queued reply cannot take the mic.
+                if (listening_mode_ == kListeningModeManualStop && manual_listening_requested_ &&
+                    GetDeviceState() == kDeviceStateListening) return false;
                 return generation == audio_generation_ && protocol_ && protocol_->IsAudioChannelOpened();
             };
             auto state = cJSON_GetObjectItem(root, "state");
