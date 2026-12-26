@@ -544,15 +544,17 @@ void Application::InitializeProtocol() {
             return;
         }
         auto pending = std::make_shared<std::unique_ptr<AudioStreamPacket>>(std::move(packet));
-        Schedule([this, pending]() {
+        Schedule([this, pending, generation = audio_generation_.load()]() {
             --scheduled_audio_;
-            if (!aborted_ && GetDeviceState() == kDeviceStateSpeaking) {
+            if (generation == audio_generation_ && protocol_ && protocol_->IsAudioChannelOpened() &&
+                !aborted_ && GetDeviceState() == kDeviceStateSpeaking) {
                 audio_service_.PushPacketToDecodeQueue(std::move(*pending));
             }
         });
     });
     
     protocol_->OnAudioChannelOpened([this, codec, &board]() {
+        ++audio_generation_;
         board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
         if (protocol_->server_sample_rate() != codec->output_sample_rate()) {
             ESP_LOGW(TAG, "Server sample rate %d does not match device output sample rate %d, resampling may cause distortion",
@@ -578,12 +580,18 @@ void Application::InitializeProtocol() {
             return;
         }
         if (strcmp(type->valuestring, "tts") == 0) {
+            // The main task may close or replace a channel before this FIFO drains.
+            // Manual release can leave it open in Idle for a valid reply.
+            auto current = [this, generation = audio_generation_.load()] {
+                return generation == audio_generation_ && protocol_ && protocol_->IsAudioChannelOpened();
+            };
             auto state = cJSON_GetObjectItem(root, "state");
             if (!cJSON_IsString(state) || !state->valuestring) {
                 return;
             }
             if (strcmp(state->valuestring, "start") == 0) {
-                Schedule([this]() {
+                Schedule([this, current]() {
+                    if (!current()) return;
                     if (SetDeviceState(kDeviceStateSpeaking)) {
                         // A short reply can reach Listening again before the state event runs.
                         // Pause here so automatic listening still drains playback and restarts once.
@@ -596,7 +604,8 @@ void Application::InitializeProtocol() {
                     }
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
-                Schedule([this]() {
+                Schedule([this, current]() {
+                    if (!current()) return;
                     if (GetDeviceState() == kDeviceStateSpeaking) {
                         if (listening_mode_ == kListeningModeManualStop) {
                             SetDeviceState(kDeviceStateIdle);
@@ -608,8 +617,9 @@ void Application::InitializeProtocol() {
             } else if (strcmp(state->valuestring, "sentence_start") == 0) {
                 auto text = cJSON_GetObjectItem(root, "text");
                 if (cJSON_IsString(text)) {
-                    ESP_LOGI(TAG, "<< %s", text->valuestring);
-                    Schedule([display, message = std::string(text->valuestring)]() {
+                    Schedule([display, current, message = std::string(text->valuestring)]() {
+                        if (!current()) return;
+                        ESP_LOGI(TAG, "<< %s", message.c_str());
                         display->SetChatMessage("assistant", message.c_str());
                     });
                 }

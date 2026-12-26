@@ -1458,6 +1458,7 @@ def fixture():
     main = Path(__file__).resolve().parents[1] / 'esp32-s3r16n8-idf/main'
     app = (main / 'application.cc').read_text(encoding='utf-8')
     audio = (main / 'audio/audio_service.cc').read_text(encoding='utf-8')
+    opened = block(app, 'protocol_->OnAudioChannelOpened(')
     incoming = block(app, 'protocol_->OnIncomingJson(')
     tts = incoming[incoming.index('auto type ='):incoming.index('else if (strcmp(type->valuestring, "stt")')]
     states = block(app, 'void Application::HandleStateChangedEvent()')
@@ -1505,14 +1506,18 @@ void check_mcp_integer() {
 }
 
 struct Field { bool string; const char* valuestring; };
-struct Message { const Field* type; const Field* state; };
+struct Message { const Field* type; const Field* state; const Field* text; };
 const Field* cJSON_GetObjectItem(const Message* root, const char* name) {
     if (!strcmp(name, "type")) return root->type;
     if (!strcmp(name, "state")) return root->state;
+    if (!strcmp(name, "text")) return root->text;
     return nullptr;
 }
 bool cJSON_IsString(const Field* field) { return field && field->string; }
-struct Display { void SetChatMessage(const char*, const char*) {} };
+struct Display {
+    std::string last;
+    void SetChatMessage(const char*, const char* text) { last=text; }
+};
 
 using AudioStreamPacket = int;
 enum { kDeviceStateIdle, kDeviceStateListening, kDeviceStateSpeaking,
@@ -1553,6 +1558,8 @@ struct Audio {
 #define ESP_LOGI(...)
 struct Protocol {
     int aborts = 0, starts = 0, stops = 0;
+    bool open = true;
+    bool IsAudioChannelOpened() const { return open; }
     void SendStopListening() { ++stops; }
     void SendStartListening(int) { ++starts; }
     void SendAbortSpeaking(int) { ++aborts; }
@@ -1563,7 +1570,7 @@ struct App {
     int state = kDeviceStateListening, listening_mode_ = kListeningModeAutoStop;
     bool changed = false, play_popup_on_listening_ = false;
     Audio audio_service_;
-    std::atomic<unsigned> scheduled_audio_{0};
+    std::atomic<unsigned> scheduled_audio_{0}, audio_generation_{0};
     bool aborted_ = false;
     std::deque<std::function<void()>> fifo;
     void Schedule(std::function<void()> f) { fifo.push_back(std::move(f)); }
@@ -1584,10 +1591,13 @@ struct App {
         }
     }
     const Field tts{true, "tts"};
-    void message(const Field* type_field, const Field* status) {
-        const Message data{type_field, status};
+    Display screen;
+    void opened() {
+        ''' + opened[1:opened.index('board.SetPowerSaveLevel')] + '''
+    }
+    void message(const Field* type_field, const Field* status, const Field* text=nullptr) {
+        const Message data{type_field, status, text};
         const auto* root = &data;
-        Display screen;
         auto* display = &screen;
         ''' + tts + '''
     }
@@ -1620,6 +1630,41 @@ int main() {
     failed.dispatch();
     assert(failed.state == kDeviceStateIdle && !failed.audio_service_.running);
     assert(failed.remote.starts == 1 && failed.remote.stops == 1);
+    // Closing after enqueue must also invalidate start, stop and audio.
+    App closed;
+    closed.start(); closed.send(1); closed.stop();
+    closed.remote.open=false;
+    closed.state=kDeviceStateIdle;
+    closed.drain(); closed.dispatch();
+    assert(closed.state==kDeviceStateIdle && !closed.remote.starts && !closed.scheduled_audio_);
+    assert(!closed.audio_service_.resets && closed.audio_service_.audio_decode_queue_.empty());
+
+    // Replacing a channel must not let old callbacks interrupt valid playback.
+    App replaced;
+    replaced.start(); replaced.drain();
+    assert(replaced.state==kDeviceStateSpeaking);
+    replaced.start(); replaced.send(1); replaced.stop();
+    const Field sentence{true, "sentence_start"}, old_line{true, "old"}, reply{true, "current"};
+    replaced.message(&replaced.tts, &sentence, &old_line);
+    replaced.opened();
+    replaced.drain();
+    assert(replaced.state==kDeviceStateSpeaking && replaced.audio_service_.resets==1);
+    assert(replaced.audio_service_.audio_decode_queue_.empty() && !replaced.scheduled_audio_);
+    assert(replaced.screen.last.empty());
+    replaced.message(&replaced.tts, &sentence, &reply);
+    replaced.drain();
+    assert(replaced.screen.last=="current");
+
+    // A manual release returns to Idle but deliberately leaves the channel open.
+    App manual;
+    manual.state=kDeviceStateIdle;
+    manual.listening_mode_=kListeningModeManualStop;
+    manual.audio_service_.running=false;
+    manual.start(); manual.send(2); manual.drain();
+    assert(manual.state==kDeviceStateSpeaking && manual.audio_service_.audio_decode_queue_.size()==1);
+    manual.stop(); manual.drain();
+    assert(manual.state==kDeviceStateIdle && !manual.remote.starts);
+
     App guarded;
     const Field wrong_type{false, "start"}, number{false, nullptr}, valid{true, "start"};
     const Field no_value{true, nullptr}, unknown{true, "unknown"};

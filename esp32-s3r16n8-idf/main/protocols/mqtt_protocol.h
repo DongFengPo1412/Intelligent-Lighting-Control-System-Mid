@@ -49,6 +49,7 @@ private:
     std::atomic<bool> interrupted_{false};
     mutable std::mutex session_mutex_;
     bool awaiting_hello_ = false;
+    bool accepting_tts_ = false;  // Protected by session_mutex_ together with session_id_.
     bool replace_client_ = false;
     std::mutex channel_mutex_;
     std::unique_ptr<Mqtt> mqtt_;

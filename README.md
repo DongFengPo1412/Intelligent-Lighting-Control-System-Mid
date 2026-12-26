@@ -100,6 +100,8 @@ The S3 drops late wake word samples and AFE detection results after a restart. P
 
 With MQTT, the S3 starts listening only after the server replies with `hello`, the UDP socket connects and the control link is still up. A control disconnect or receive timeout closes the audio channel. Queued `goodbye` messages apply only to the session that received them. After a handshake timeout, MQTT retries with a fresh client and WebSocket with a new connection. [Channel tests](tests/test_channels.py) cover disconnects during setup, delayed callbacks and retries.
 
+MQTT accepts TTS only while the audio session is active and checks `session_id` when present. The main task drops queued TTS events and audio packets if the channel closes or a new one opens. Releasing the talk button still allows a reply on the open channel. MCP commands remain independent of audio.
+
 The S3 ignores TTS events with a missing, non-string or unknown `state` and preserves the current playback and listening state. The main task processes TTS start, audio packets and stop in queue order, resetting the decoder before accepting the first packet of a new turn. In automatic mode, voice processing pauses at TTS start, even for a short reply. It resumes after the last PCM packet and all complete 512-sample spectrum windows have been processed. An explicit interruption discards queued audio and invalidates pending decode results. Exiting music mode or resetting the decoder discards any partial window.
 
 If the Opus decoder or a required output resampler fails to initialize, the S3 drops that packet and retries on the next one. A failed conversion never sends PCM at the wrong rate to the playback queue.

@@ -133,7 +133,13 @@ cJSON* cJSON_ParseWithLength(const char* s,size_t) {
 }
 cJSON* cJSON_Parse(const char* s) { return cJSON_ParseWithLength(s,0); }
 cJSON* cJSON_GetObjectItem(const cJSON* obj, std::string key) {
-    static cJSON hello{"hello"}, transport{"websocket"}, message{"tts"};
+    static cJSON hello{"hello"}, transport{"websocket"}, message{"tts"}, tool{"mcp"};
+    if (obj->valuestring[0]=='#' && key=="type") return &tool;
+    if (obj->valuestring[0]=='!' && key=="session_id") {
+        static cJSON sid{};
+        sid.valuestring=obj->valuestring+1;
+        return obj->valuestring[1] ? &sid : nullptr;
+    }
     static cJSON bye{"goodbye"}, session{};
     if (obj->valuestring[0]=='-') {
         if (key=="type") return &bye;
@@ -288,6 +294,35 @@ int main() {
     mqtt.CloseAudioChannel();  // Wi-Fi loss handled before the queued MQTT close
     queue.drain();
     assert(!Udp::live && retired==5);
+    // The control socket survives local audio closure. Simulate TTS for
+    // session a (!a), for another session (!b), without an ID (!) and MCP (#).
+    int replies=0, tools=0;
+    mqtt.on_incoming_json_=[&](const cJSON* msg) {
+        if (msg->valuestring[0]=='!') ++replies;
+        else if (msg->valuestring[0]=='#') ++tools;
+    };
+    during_wait=hello;
+    assert(mqtt.OpenAudioChannel());
+    Mqtt::current->message("", "!a");
+    Mqtt::current->message("", "!");
+    assert(replies==2);
+    mqtt.CloseAudioChannel();
+    Mqtt::current->message("", "!a");
+    Mqtt::current->message("", "!");
+    Mqtt::current->message("", "#");
+    assert(replies==2 && tools==1);
+    during_wait=[] { Mqtt::current->message("", "b"); };
+    assert(mqtt.OpenAudioChannel());
+    auto previous=mqtt.last_incoming_time_;
+    Mqtt::current->message("", "!a");
+    assert(replies==2 && previous==mqtt.last_incoming_time_);
+    Mqtt::current->message("", "!b");
+    assert(replies==3);
+    Mqtt::current->drop();
+    Mqtt::current->recover();
+    Mqtt::current->message("", "!b");
+    queue.drain();
+    assert(replies==3 && !Udp::live);
     during_wait={};
 
     Callbacks old;
@@ -346,4 +381,4 @@ if __name__ == '__main__':
             flags = ['-std=c++20', '-pthread', str(src), '-o', str(exe)]
         subprocess.run([compiler, *flags], check=True, cwd=root)
         subprocess.run([exe], check=True, cwd=root, timeout=15)
-        print('PASS: UDP readiness, MQTT disconnects, expiry and retries, deferred closes, WebSocket callback lifetime')
+        print('PASS: UDP readiness, MQTT disconnects, expiry and retries, deferred closes, TTS session filtering, independent MCP, WebSocket callback lifetime')

@@ -134,6 +134,8 @@ private:
     ListeningMode listening_mode_ = kListeningModeAutoStop;
     std::atomic<bool> manual_listening_requested_{false};
     std::atomic<unsigned> channel_request_{0};
+    // A new request can reuse an open channel. Only an actual open replaces its queued audio.
+    std::atomic<unsigned> audio_generation_{0};
     AecMode aec_mode_ = kAecOff;
     std::string last_error_message_;
     AudioService audio_service_;

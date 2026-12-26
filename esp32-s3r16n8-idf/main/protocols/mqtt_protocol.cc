@@ -144,6 +144,19 @@ bool MqttProtocol::StartMqttClient(bool report_error) {
                         (!has_id || session == session_id_)) CloseAudioChannel(false);
                 });
             }
+        } else if (strcmp(type->valuestring, "tts") == 0) {
+            // MQTT outlives the UDP stream. Admit TTS only for its live session.
+            // Queue while holding the session lock so it cannot acquire a newer
+            // channel's generation between the ID check and the application callback.
+            auto id = cJSON_GetObjectItem(root, "session_id");
+            std::lock_guard<std::mutex> lock(session_mutex_);
+            if (*client && generation == channel_generation_ && accepting_tts_ && !interrupted_ &&
+                (!id || (cJSON_IsString(id) && id->valuestring && session_id_ == id->valuestring))) {
+                last_incoming_time_ = std::chrono::steady_clock::now();
+                if (on_incoming_json_) on_incoming_json_(root);
+            }
+            cJSON_Delete(root);
+            return;
         } else if (on_incoming_json_ != nullptr) {
             on_incoming_json_(root);
         }
@@ -216,6 +229,10 @@ void MqttProtocol::CloseAudioChannel(bool send_goodbye) {
         std::lock_guard<std::mutex> lock(channel_mutex_);
         // Wi-Fi loss can follow a control disconnect before Idle is processed.
         if (!udp_) return;
+        {
+            std::lock_guard<std::mutex> session_lock(session_mutex_);
+            accepting_tts_ = false;
+        }
         udp_.reset();
     }
 
@@ -238,6 +255,10 @@ void MqttProtocol::CloseAudioChannel(bool send_goodbye) {
 
 bool MqttProtocol::OpenAudioChannel() {
     // Retire a timed-out channel before the new hello changes session state.
+    {
+        std::lock_guard<std::mutex> lock(session_mutex_);
+        accepting_tts_ = false;
+    }
     {
         std::lock_guard<std::mutex> lock(channel_mutex_);
         udp_.reset();
@@ -352,6 +373,10 @@ bool MqttProtocol::OpenAudioChannel() {
 
     if (on_audio_channel_opened_ != nullptr) {
         on_audio_channel_opened_();
+    }
+    {
+        std::lock_guard<std::mutex> session_lock(session_mutex_);
+        accepting_tts_ = true;
     }
     return true;
 }
