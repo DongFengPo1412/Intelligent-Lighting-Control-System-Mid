@@ -210,6 +210,7 @@ struct Task {
     std::vector<int16_t> pcm = std::vector<int16_t>(960);
 };
 struct Encoder {
+    bool service_stopped_ = false;
     std::mutex audio_queue_mutex_;
     std::deque<std::unique_ptr<AudioStreamPacket>> audio_send_queue_, audio_testing_queue_;
     struct { int encode_count = 0; } debug_statistics_;
@@ -272,6 +273,10 @@ void check_encoder() {
         e.encode(&frame);
         assert(e.audio_send_queue_.empty());
     }
+    Encoder stopped;
+    stopped.service_stopped_ = true;
+    stopped.encode(&frame);
+    assert(stopped.audio_send_queue_.empty());
     Encoder unavailable;
     unavailable.fault = 4;
     for (int i = 0; i < 100; ++i) {
@@ -579,6 +584,128 @@ void check() {
 '''
 
 
+def voice_fixture(main, audio):
+    """Run real AFE worker and queue admission across deterministic turn changes."""
+    voice = (main / 'audio/processors/afe_audio_processor.cc').read_text(encoding='utf-8')
+    return r"""
+#include <algorithm>
+namespace turns {
+#define ESP_LOGI(...)
+#define ESP_LOGW(...)
+#define pdMS_TO_TICKS(n) (n)
+enum {VAD_SPEECH, VAD_SILENCE, PROCESSOR_RUNNING=1, portMAX_DELAY=-1, pdFALSE=0, pdTRUE=1,
+      ESP_FAIL=-1, kAudioTaskTypeEncodeToSendQueue, MAX_ENCODE_TASKS_IN_QUEUE=2, MAX_TIMESTAMPS_IN_QUEUE=2};
+struct Packet { int16_t* data; int data_size, vad_state; int ret_value=0; };
+struct Reader {
+    std::deque<Packet> pending;
+    Packet last;
+    std::function<void()> during_fetch;
+    int get_fetch_chunksize(int*) { return 160; }
+    int get_feed_chunksize(int*) { return 160; }
+    void reset_buffer(int*) { pending.clear(); }
+    Packet* fetch_with_delay(int*, int ticks) {
+        assert(ticks > 0);
+        if (pending.empty()) throw 1;
+        last = pending.front();
+        pending.pop_front();
+        if (during_fetch) during_fetch();
+        return &last;
+    }
+};
+struct Processor {
+    Reader reader, *afe_iface_=&reader;
+    int event_group_=1, *afe_data_=&event_group_, bits=0, frame_samples_=960;
+    bool is_speaking_=false;
+    std::atomic<uint32_t> session_{0};
+    uint32_t output_session_=0;
+    std::mutex input_buffer_mutex_;
+    std::vector<int16_t> input_buffer_, output_buffer_;
+    std::function<void(bool)> vad_state_change_callback_;
+    std::function<void(std::vector<int16_t>&&)> output_callback_;
+    void xEventGroupSetBits(int,int b){bits|=b;}
+    void xEventGroupClearBits(int,int b){bits&=~b;}
+    int xEventGroupGetBits(int){return bits;}
+    void xEventGroupWaitBits(int,int,int,int,int){assert(bits);}
+    void Start() """ + block(voice,'void AfeAudioProcessor::Start(') + """
+    void Stop() """ + block(voice,'void AfeAudioProcessor::Stop(') + """
+    bool IsRunning() """ + block(voice,'bool AfeAudioProcessor::IsRunning(') + """
+    bool IsCurrentOutput() """ + block(voice,'bool AfeAudioProcessor::IsCurrentOutput(') + """
+    void AudioProcessorTask() """ + block(voice,'void AfeAudioProcessor::AudioProcessorTask(') + """
+    void push(std::vector<int16_t>& samples, int state=VAD_SPEECH) {
+        reader.pending.push_back({samples.data(), int(samples.size()*2), state});
+        try { AudioProcessorTask(); } catch(int) {}
+    }
+};
+struct AudioTask {int type, timestamp; std::vector<int16_t> pcm;};
+struct Queue {
+    Processor* audio_processor_;
+    bool service_stopped_=false;
+    std::mutex audio_queue_mutex_;
+    std::deque<int> timestamp_queue_;
+    std::deque<std::unique_ptr<AudioTask>> audio_encode_queue_;
+    struct Gate {
+        std::function<void()> on_full;
+        void notify_all() {}
+        void wait(std::unique_lock<std::mutex>& lock, std::function<bool()> ready) {
+            if (!ready()) { lock.unlock(); on_full(); lock.lock(); }
+            assert(ready());
+        }
+    } audio_queue_cv_;
+    void submit(int type, std::vector<int16_t>&& pcm) """ + block(audio,'void AudioService::PushTaskToEncodeQueue(') + """
+};
+void check() {
+    for (int n : {160,256,320,480,512,800,960}) {
+        Processor p;
+        int starts=0, ends=0, frames=0;
+        p.vad_state_change_callback_=[&](bool b){ b ? ++starts : ++ends; };
+        p.output_callback_=[&](std::vector<int16_t>&& frame){
+            assert(frame.size()==960);
+            assert(std::all_of(frame.begin(), frame.end(), [](int x){return x==22;}));
+            ++frames;
+        };
+        std::vector<int16_t> old(n,11), first(160,22), rest(800,22), full(960,22);
+        p.Start();
+        p.push(n==960 ? full : old);
+        p.Stop();
+        p.Start();
+        frames=0;
+        p.push(first);
+        assert(frames==0 && starts==2);
+        p.push(rest);
+        assert(frames==1 && starts==2);
+        p.push(full,VAD_SILENCE);
+        p.push(full);
+        assert(frames==3 && starts==3 && ends==1);
+    }
+    Processor p;
+    Queue q{&p};
+    p.Start();
+    int events=0;
+    p.vad_state_change_callback_=[&](bool){++events;};
+    p.output_callback_=[&](std::vector<int16_t>&& frame){q.submit(kAudioTaskTypeEncodeToSendQueue,std::move(frame));};
+    std::vector<int16_t> old(960,11), full(960,22);
+    p.reader.during_fetch=[&](){p.Stop();p.Start();};
+    p.push(old);
+    assert(events==0 && q.audio_encode_queue_.empty());
+    p.reader.during_fetch=nullptr;
+    p.push(full);
+    p.push(full);
+    q.timestamp_queue_.push_back(77);
+    q.audio_queue_cv_.on_full=[&](){p.Stop();p.Start();};
+    p.push(old);
+    assert(q.audio_encode_queue_.size()==2 && q.timestamp_queue_.size()==1);
+    q.audio_encode_queue_.clear();
+    p.push(full);
+    assert(q.audio_encode_queue_.size()==1 && q.audio_encode_queue_.front()->timestamp==77);
+    assert(events==2);
+}
+#undef ESP_LOGI
+#undef ESP_LOGW
+#undef pdMS_TO_TICKS
+}
+"""
+
+
 def startup_fixture(main, audio):
     """Replay startup with deferred task entries and failing FreeRTOS/AFE calls."""
     wake = (main / 'audio/wake_words/afe_wake_word.cc').read_text(encoding='utf-8')
@@ -657,12 +784,14 @@ void xTaskNotify(Worker* worker, int value, int) {
     notice=0;
 }
 int esp_timer_start_periodic(int, int){return fail==4 ? -1 : ESP_OK;}
+void esp_timer_stop(int){}
 struct Backend {
     AudioCodec* codec_=nullptr;
     Interface* afe_iface_=nullptr;
     int *afe_data_=nullptr, event_group_=1;
     ~Backend(){if(afe_data_) afe_iface_->destroy(afe_data_);}
-    void Stop(){bits=0;}
+    int stops=0;
+    void Stop(){bits=0; ++stops;}
 };
 struct AfeWakeWord: Backend {
     srmodel_list_t* models_=nullptr;
@@ -673,6 +802,7 @@ struct AfeWakeWord: Backend {
     void Start() """ + block(wake,'void AfeWakeWord::Start(') + """
 };
 struct AfeAudioProcessor: Backend {
+    std::mutex input_buffer_mutex_;
     int frame_samples_=0;
     std::vector<int> output_buffer_;
     void AudioProcessorTask(){}
@@ -683,7 +813,12 @@ struct AfeAudioProcessor: Backend {
 struct AudioService {
     int event_group_=1, audio_power_timer_=1;
     bool service_stopped_=true, wake_word_initialized_=false, audio_processor_initialized_=false, audio_input_need_warmup_=false;
-    std::mutex input_resampler_mutex_;
+    std::mutex input_resampler_mutex_, audio_queue_mutex_;
+    std::condition_variable audio_queue_cv_;
+    bool voice_detected_ = false;
+    int decoder_epoch_ = 0;
+    std::deque<int> audio_encode_queue_, audio_decode_queue_, audio_playback_queue_;
+    std::deque<int> audio_testing_queue_, audio_send_queue_, timestamp_queue_;
     void* input_resampler_=nullptr;
     AfeWakeWord wake, *wake_word_=&wake;
     AfeAudioProcessor voice, *audio_processor_=&voice;
@@ -695,6 +830,7 @@ struct AudioService {
     void AudioOutputTask(){++entered;}
     void OpusCodecTask(){++entered;}
     bool Start() """ + block(audio,'bool AudioService::Start(') + """
+    void Stop() """ + block(audio,'void AudioService::Stop(') + """
     bool EnsureAudioProcessor() """ + block(audio,'bool AudioService::EnsureAudioProcessor(') + """
     void EnableWakeWordDetection(bool enable) """ + block(audio,'void AudioService::EnableWakeWordDetection(') + """
     void EnableVoiceProcessing(bool enable) """ + block(audio,'void AudioService::EnableVoiceProcessing(') + """
@@ -727,10 +863,25 @@ void check(){
         fail=attempts=0;
         enable(true);
         assert((bits & running) && contexts==1 && !configs);
+        svc.voice_detected_=true;
         enable(false);
+        if (!wake) assert(!svc.voice_detected_);
         enable(true);
         assert((bits & running) && attempts==1);
         assert(!wake || svc.wake.wake_words_.size()==1);
+        if (!wake) {
+            svc.voice_detected_=true;
+            svc.audio_send_queue_.push_back(22);
+            svc.timestamp_queue_.push_back(77);
+            int previous=svc.voice.stops;
+            svc.Stop();
+            assert(svc.voice.stops==previous+1 && !svc.voice_detected_);
+            assert(svc.audio_send_queue_.empty() && svc.timestamp_queue_.empty());
+            attempts=0;
+            assert(svc.Start() && !(bits & running));
+            enable(true);
+            assert(bits & running);
+        }
     }
     assert(!contexts && !configs);
 }
@@ -758,7 +909,8 @@ def fixture():
     listening = listening[listening.index('if (play_popup_on_listening_'):listening.index('#ifdef')]
     assert 'ResetDecoder' not in speaking
     return (listening_fixture() + playback_fixture() + rate_fixture(audio)
-            + encoder_fixture(audio) + wake_encoder_fixture(main) + startup_fixture(main, audio)) + r'''
+            + encoder_fixture(audio) + wake_encoder_fixture(main) + voice_fixture(main, audio)
+            + startup_fixture(main, audio)) + r'''
 #include <atomic>
 #include <cassert>
 #include <deque>
@@ -866,6 +1018,7 @@ struct App {
 };
 int main() {
     startup::check();
+    turns::check();
     listening::check();
     check_playback();
     check_rates();
@@ -977,4 +1130,4 @@ if __name__ == '__main__':
             flags = ['-std=c++20', '-pthread', str(src), '-o', str(exe)]
         subprocess.run([args.cxx, *flags], check=True, cwd=root)
         subprocess.run([exe], check=True, cwd=root, timeout=15)
-        print('PASS: S3 task group and AFE startup rollback/retry, manual release and wake transitions, AFE/Custom wake clip errors and recovery, invalid TTS state, coalesced and split TTS turns, final playback windows, stop/abort, decoder reset, sample-rate recovery, Opus encoder retry and bounded packet admission')
+        print('PASS: AFE turn boundaries, late fetch and queue admission, S3 task group and AFE startup rollback/retry, manual release and wake transitions, AFE/Custom wake clip errors and recovery, invalid TTS state, coalesced and split TTS turns, final playback windows, stop/abort, decoder reset, sample-rate recovery, Opus encoder retry and bounded packet admission')

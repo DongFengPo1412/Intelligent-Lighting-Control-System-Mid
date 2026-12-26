@@ -61,7 +61,7 @@ Equations, band boundaries, game details, and protocol issues are in the [techni
 
 [Watch the course demonstration](https://www.bilibili.com/video/BV192GR6kEHy). These images and video illustrate the course prototype; they do not establish FFT latency, recognition accuracy, or performance of the current single-panel revision. Vision frames are included in the [technical notes](docs/technical-notes.en.md#vision).
 
-Verification includes 34 WebAssembly checks, [task startup, push-to-talk, wake word, TTS sequencing, sample-rate recovery and Opus encoder retry tests](tests/test_tts.py), a WROOM firmware build and compilation of ten S3 source files.
+Verification includes 34 WebAssembly checks, [task startup, push-to-talk, wake word, AFE turn boundaries, TTS sequencing, sample-rate recovery and Opus encoder retry tests](tests/test_tts.py), a WROOM firmware build and compilation of ten S3 source files.
 
 ## Quick start
 
@@ -89,6 +89,8 @@ The firmware sends a beat flag and sixteen bands in silence frames and validates
 Connect S3 GPIO17 TX to WROOM GPIO16 RX with signal ground. Reverse UART is unused: WROOM TX is -1 and S3 does not assign GPIO18 to RX. GPIO18 remains available to the lamp controller; remove the old WROOM-to-S3 reverse wire. Confirm the actual board wiring before operation.
 
 The S3 starts audio only when the input, output and Opus tasks and the power timer are ready. If an AFE task fails to start, the affected wake word or voice processing path stays inactive and retries the next time it is enabled.
+
+When listening resumes, the S3 audio front end (AFE) discards any partial frame from the previous turn and resets voice activity detection. Each frame holds 960 samples at 16 kHz (60 ms).
 
 Releasing the push-to-talk button before the audio channel opens cancels manual listening. The S3 can wake on a new or reused channel. If opening the channel fails, it returns to standby and resumes wake word detection. If the AFE or Custom wake word detector cannot start its encoder or encode a valid Opus frame, the S3 stops sending that clip and proceeds with the wake notification. The next wake uses fresh audio.
 

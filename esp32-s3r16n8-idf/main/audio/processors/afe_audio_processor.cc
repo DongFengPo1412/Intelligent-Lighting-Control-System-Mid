@@ -124,13 +124,14 @@ void AfeAudioProcessor::Feed(std::vector<int16_t>&& data) {
 }
 
 void AfeAudioProcessor::Start() {
+    std::lock_guard<std::mutex> lock(input_buffer_mutex_);
     xEventGroupSetBits(event_group_, PROCESSOR_RUNNING);
 }
 
 void AfeAudioProcessor::Stop() {
-    if (event_group_) xEventGroupClearBits(event_group_, PROCESSOR_RUNNING);
-
     std::lock_guard<std::mutex> lock(input_buffer_mutex_);
+    if (event_group_) xEventGroupClearBits(event_group_, PROCESSOR_RUNNING);
+    ++session_;  // Invalidate even a fetch that returns after the next Start().
     if (afe_data_ != nullptr) {
         afe_iface_->reset_buffer(afe_data_);
     }
@@ -139,6 +140,10 @@ void AfeAudioProcessor::Stop() {
 
 bool AfeAudioProcessor::IsRunning() {
     return xEventGroupGetBits(event_group_) & PROCESSOR_RUNNING;
+}
+
+bool AfeAudioProcessor::IsCurrentOutput() {
+    return IsRunning() && output_session_ == session_.load();
 }
 
 void AfeAudioProcessor::OnOutput(std::function<void(std::vector<int16_t>&& data)> callback) {
@@ -158,16 +163,18 @@ void AfeAudioProcessor::AudioProcessorTask() {
     while (true) {
         xEventGroupWaitBits(event_group_, PROCESSOR_RUNNING, pdFALSE, pdTRUE, portMAX_DELAY);
 
-        auto res = afe_iface_->fetch_with_delay(afe_data_, portMAX_DELAY);
-        if ((xEventGroupGetBits(event_group_) & PROCESSOR_RUNNING) == 0) {
-            continue;
+        const auto session = session_.load();
+        if (!IsRunning()) continue;
+        if (output_session_ != session) {
+            // Stop never mutates buffers that the worker might still be using.
+            output_buffer_.clear();
+            is_speaking_ = false;
+            output_session_ = session;
         }
-        if (res == nullptr || res->ret_value == ESP_FAIL) {
-            if (res != nullptr) {
-                ESP_LOGI(TAG, "Error code: %d", res->ret_value);
-            }
-            continue;
-        }
+
+        // Bound a pending fetch during the 120 ms input warm-up after restart.
+        auto res = afe_iface_->fetch_with_delay(afe_data_, pdMS_TO_TICKS(40));
+        if (!IsCurrentOutput() || res == nullptr || res->ret_value == ESP_FAIL) continue;
 
         // VAD state change
         if (vad_state_change_callback_) {
@@ -180,14 +187,14 @@ void AfeAudioProcessor::AudioProcessorTask() {
             }
         }
 
-        if (output_callback_) {
+        if (output_callback_ && IsCurrentOutput()) {
             size_t samples = res->data_size / sizeof(int16_t);
             
             // Add data to buffer
             output_buffer_.insert(output_buffer_.end(), res->data, res->data + samples);
             
             // Output complete frames when buffer has enough data
-            while (output_buffer_.size() >= frame_samples_) {
+            while (output_buffer_.size() >= frame_samples_ && IsCurrentOutput()) {
                 if (output_buffer_.size() == frame_samples_) {
                     // If buffer size equals frame size, move the entire buffer
                     output_callback_(std::move(output_buffer_));

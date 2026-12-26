@@ -148,7 +148,11 @@ void AudioService::Initialize(AudioCodec* codec) {
     });
 
     audio_processor_->OnVadStateChange([this](bool speaking) {
-        voice_detected_ = speaking;
+        {
+            std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+            if (!audio_processor_->IsCurrentOutput()) return;
+            voice_detected_ = speaking;
+        }
         if (callbacks_.on_vad_change) {
             callbacks_.on_vad_change(speaking);
         }
@@ -222,12 +226,17 @@ void AudioService::Stop() {
     SetMusicMode(false);
     esp_timer_stop(audio_power_timer_);
     service_stopped_ = true;
+    // OTA failure can restart this service without recreating the AFE worker.
+    if (audio_processor_initialized_) audio_processor_->Stop();
     xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING |
         AS_EVENT_WAKE_WORD_RUNNING |
         AS_EVENT_AUDIO_PROCESSOR_RUNNING);
 
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
     ++decoder_epoch_;
+    voice_detected_ = false;
+    audio_send_queue_.clear();
+    timestamp_queue_.clear();
     audio_encode_queue_.clear();
     audio_decode_queue_.clear();
     audio_playback_queue_.clear();
@@ -616,6 +625,7 @@ void AudioService::OpusCodecTask() {
                     if (task->type == kAudioTaskTypeEncodeToSendQueue) {
                         {
                             std::lock_guard<std::mutex> lock2(audio_queue_mutex_);
+                            if (service_stopped_) continue;
                             audio_send_queue_.push_back(std::move(packet));
                         }
                         if (callbacks_.on_send_queue_available) {
@@ -712,6 +722,15 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
     /* Push the task to the encode queue */
     std::unique_lock<std::mutex> lock(audio_queue_mutex_);
 
+    // An old callback can still be waiting for space when listening resumes.
+    auto stale = [this, type]() {
+        return type == kAudioTaskTypeEncodeToSendQueue && !audio_processor_->IsCurrentOutput();
+    };
+    audio_queue_cv_.wait(lock, [this, &stale]() {
+        return service_stopped_ || stale() || audio_encode_queue_.size() < MAX_ENCODE_TASKS_IN_QUEUE;
+    });
+    if (service_stopped_ || stale()) return;
+
     /* If the task is to send queue, we need to set the timestamp */
     if (type == kAudioTaskTypeEncodeToSendQueue && !timestamp_queue_.empty()) {
         if (timestamp_queue_.size() <= MAX_TIMESTAMPS_IN_QUEUE) {
@@ -722,8 +741,6 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
         timestamp_queue_.pop_front();
     }
 
-    audio_queue_cv_.wait(lock, [this]() { return service_stopped_ || audio_encode_queue_.size() < MAX_ENCODE_TASKS_IN_QUEUE; });
-    if (service_stopped_) return;
     audio_encode_queue_.push_back(std::move(task));
     audio_queue_cv_.notify_all();
 }
@@ -840,6 +857,9 @@ void AudioService::EnableVoiceProcessing(bool enable) {
     } else {
         audio_processor_->Stop();
         xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
+        std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+        voice_detected_ = false;
+        audio_queue_cv_.notify_all();
     }
 }
 

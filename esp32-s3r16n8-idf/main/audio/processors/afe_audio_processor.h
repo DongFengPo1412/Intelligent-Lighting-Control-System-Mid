@@ -10,6 +10,7 @@
 #include <vector>
 #include <functional>
 #include <mutex>
+#include <atomic>
 
 #include "audio_processor.h"
 #include "audio_codec.h"
@@ -24,6 +25,7 @@ public:
     void Start() override;
     void Stop() override;
     bool IsRunning() override;
+    bool IsCurrentOutput() override;
     void OnOutput(std::function<void(std::vector<int16_t>&& data)> callback) override;
     void OnVadStateChange(std::function<void(bool speaking)> callback) override;
     size_t GetFeedSize() override;
@@ -40,6 +42,9 @@ private:
     bool is_speaking_ = false;
     std::vector<int16_t> input_buffer_;
     std::mutex input_buffer_mutex_;
+    std::atomic<uint32_t> session_{0};
+    // Only AudioProcessorTask and its synchronous callbacks read this state.
+    uint32_t output_session_ = 0;
     std::vector<int16_t> output_buffer_;
 
     void AudioProcessorTask();
