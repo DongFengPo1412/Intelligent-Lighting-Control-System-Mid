@@ -579,6 +579,172 @@ void check() {
 '''
 
 
+def startup_fixture(main, audio):
+    """Replay startup with deferred task entries and failing FreeRTOS/AFE calls."""
+    wake = (main / 'audio/wake_words/afe_wake_word.cc').read_text(encoding='utf-8')
+    voice = (main / 'audio/processors/afe_audio_processor.cc').read_text(encoding='utf-8')
+    return r"""
+#include <cstdlib>
+#include <cstring>
+#include <sstream>
+namespace startup {
+#define ESP_LOGI(...)
+#define ESP_LOGE(...)
+#define ESP_LOGD(...)
+#define ESP_WN_PREFIX "wn"
+#define ESP_NSNET_PREFIX "ns"
+#define ESP_VADN_PREFIX "vad"
+#define CONFIG_USE_AUDIO_PROCESSOR 1
+enum { AFE_MODE_HIGH_PERF, AFE_TYPE_SR, AFE_TYPE_VC, AFE_MEMORY_ALLOC_MORE_PSRAM,
+       AEC_MODE_SR_HIGH_PERF, AEC_MODE_VOIP_HIGH_PERF, AFE_NS_MODE_NET, VAD_MODE_0,
+       OPUS_FRAME_DURATION_MS=60, PROCESSOR_RUNNING=1, DETECTION_RUNNING_EVENT=2,
+       AS_EVENT_AUDIO_TESTING_RUNNING=4, AS_EVENT_WAKE_WORD_RUNNING=8, AS_EVENT_AUDIO_PROCESSOR_RUNNING=16,
+       pdPASS=1, pdTRUE=1, ESP_OK=0, eSetValueWithOverwrite=1, tskNO_AFFINITY=-1, portMAX_DELAY=-1 };
+struct AudioCodec { int input_reference(){return 0;} int input_channels(){return 1;} };
+struct srmodel_list_t { int num=1; char name[3]="wn"; char* model_name[1]={name}; };
+srmodel_list_t* esp_srmodel_init(const char*) { return nullptr; }
+char* esp_srmodel_filter(srmodel_list_t* p, const char*, void*) { assert(p); return p->name; }
+char* esp_srmodel_get_wake_words(srmodel_list_t*, char*) {
+    return strcpy(static_cast<char*>(std::malloc(5)), "wake");
+}
+int bits=0, attempts=0, fail=0, contexts=0, configs=0, entered=0, exits=0;
+int xEventGroupCreate(){return 1;}
+void xEventGroupSetBits(int, int b){bits|=b;}
+void xEventGroupClearBits(int, int b){bits&=~b;}
+void esp_ae_rate_cvt_reset(void*){}
+struct afe_config_t {
+    int aec_init, aec_mode, afe_perferred_core, afe_perferred_priority, memory_alloc_mode;
+    int vad_mode, vad_min_noise_ms, ns_init, afe_ns_mode, agc_init, vad_init;
+    char *vad_model_name, *ns_model_name;
+};
+afe_config_t* afe_config_init(const char*, srmodel_list_t*, int, int){
+    if (fail==-1) return nullptr;
+    ++configs;
+    return new afe_config_t{};
+}
+void afe_config_free(afe_config_t* p){
+    assert(!p->vad_model_name && !p->ns_model_name);
+    --configs;
+    delete p;
+}
+struct Interface {
+    int* create_from_config(afe_config_t*){ if (fail==-3) return nullptr; ++contexts; return new int(160); }
+    int get_feed_chunksize(int* p){return fail==-4 ? 0 : *p;}
+    int get_fetch_chunksize(int* p){return fail==-5 ? 0 : *p;}
+    void destroy(int* p){--contexts; delete p;}
+} iface;
+Interface* esp_afe_handle_from_config(afe_config_t*){return fail==-2 ? nullptr : &iface;}
+using TaskFunction_t = void(*)(void*);
+using BaseType_t = int;
+using UBaseType_t = unsigned;
+struct Worker { TaskFunction_t run; void* arg; } workers[3];
+using TaskHandle_t = Worker*;
+int notice=0;
+int ulTaskNotifyTake(int,int){assert(notice);return notice;}
+void vTaskDelete(void* p){assert(!p);++exits;}
+int xTaskCreatePinnedToCore(TaskFunction_t run, const char*, int, void* arg, int, Worker** handle, int){
+    if (++attempts == fail) { *handle=nullptr; return -1; }
+    *handle=&workers[attempts-1];
+    **handle={run,arg};
+    return pdPASS;
+}
+int xTaskCreate(TaskFunction_t, const char*, int, void*, int, void*){
+    return ++attempts == fail ? -1 : pdPASS;
+}
+void xTaskNotify(Worker* worker, int value, int) {
+    notice=value;
+    worker->run(worker->arg);
+    notice=0;
+}
+int esp_timer_start_periodic(int, int){return fail==4 ? -1 : ESP_OK;}
+struct Backend {
+    AudioCodec* codec_=nullptr;
+    Interface* afe_iface_=nullptr;
+    int *afe_data_=nullptr, event_group_=1;
+    ~Backend(){if(afe_data_) afe_iface_->destroy(afe_data_);}
+    void Stop(){bits=0;}
+};
+struct AfeWakeWord: Backend {
+    srmodel_list_t* models_=nullptr;
+    bool owns_models_=false;
+    std::vector<std::string> wake_words_;
+    void AudioDetectionTask(){}
+    bool Initialize(AudioCodec* codec, srmodel_list_t* models_list) """ + block(wake,'bool AfeWakeWord::Initialize(') + """
+    void Start() """ + block(wake,'void AfeWakeWord::Start(') + """
+};
+struct AfeAudioProcessor: Backend {
+    int frame_samples_=0;
+    std::vector<int> output_buffer_;
+    void AudioProcessorTask(){}
+    void Initialize(AudioCodec* codec, int frame_duration_ms, srmodel_list_t* models_list) """ + block(voice,'void AfeAudioProcessor::Initialize(') + """
+    size_t GetFeedSize() """ + block(voice,'size_t AfeAudioProcessor::GetFeedSize(') + """
+    void Start() """ + block(voice,'void AfeAudioProcessor::Start(') + """
+};
+struct AudioService {
+    int event_group_=1, audio_power_timer_=1;
+    bool service_stopped_=true, wake_word_initialized_=false, audio_processor_initialized_=false, audio_input_need_warmup_=false;
+    std::mutex input_resampler_mutex_;
+    void* input_resampler_=nullptr;
+    AfeWakeWord wake, *wake_word_=&wake;
+    AfeAudioProcessor voice, *audio_processor_=&voice;
+    AudioCodec codec, *codec_=&codec;
+    srmodel_list_t models, *models_list_=&models;
+    void SetMusicMode(bool){}
+    void ResetDecoder(){}
+    void AudioInputTask(){++entered;}
+    void AudioOutputTask(){++entered;}
+    void OpusCodecTask(){++entered;}
+    bool Start() """ + block(audio,'bool AudioService::Start(') + """
+    bool EnsureAudioProcessor() """ + block(audio,'bool AudioService::EnsureAudioProcessor(') + """
+    void EnableWakeWordDetection(bool enable) """ + block(audio,'void AudioService::EnableWakeWordDetection(') + """
+    void EnableVoiceProcessing(bool enable) """ + block(audio,'void AudioService::EnableVoiceProcessing(') + """
+};
+void check(){
+    for(int error : {1,2,3,4}){
+        AudioService svc;
+        fail=error;
+        attempts=entered=exits=0;
+        assert(!svc.Start() && svc.service_stopped_);
+        assert(entered==0 && exits==error-1);
+        fail=attempts=exits=0;
+        assert(svc.Start() && svc.Start());
+        assert(entered==3 && attempts==3 && exits==3);
+    }
+    for(bool wake : {true,false}) for(int error : {-1,-2,-3,-4,-5,1}){
+        AudioService svc;
+        svc.service_stopped_=false;
+        auto enable=[&](bool on){
+            if(wake) svc.EnableWakeWordDetection(on);
+            else svc.EnableVoiceProcessing(on);
+        };
+        auto running=wake ? AS_EVENT_WAKE_WORD_RUNNING : AS_EVENT_AUDIO_PROCESSOR_RUNNING;
+        fail=error;
+        bits=attempts=0;
+        enable(true);
+        assert(!bits && !svc.wake_word_initialized_ && !svc.audio_processor_initialized_);
+        assert(configs==0 && contexts==0);
+        enable(false);
+        fail=attempts=0;
+        enable(true);
+        assert((bits & running) && contexts==1 && !configs);
+        enable(false);
+        enable(true);
+        assert((bits & running) && attempts==1);
+        assert(!wake || svc.wake.wake_words_.size()==1);
+    }
+    assert(!contexts && !configs);
+}
+#undef CONFIG_USE_AUDIO_PROCESSOR
+#undef ESP_WN_PREFIX
+#undef ESP_NSNET_PREFIX
+#undef ESP_VADN_PREFIX
+#undef ESP_LOGI
+#undef ESP_LOGE
+#undef ESP_LOGD
+}
+"""
+
+
 def fixture():
     main = Path(__file__).resolve().parents[1] / 'esp32-s3r16n8-idf/main'
     app = (main / 'application.cc').read_text(encoding='utf-8')
@@ -592,7 +758,7 @@ def fixture():
     listening = listening[listening.index('if (play_popup_on_listening_'):listening.index('#ifdef')]
     assert 'ResetDecoder' not in speaking
     return (listening_fixture() + playback_fixture() + rate_fixture(audio)
-            + encoder_fixture(audio) + wake_encoder_fixture(main)) + r'''
+            + encoder_fixture(audio) + wake_encoder_fixture(main) + startup_fixture(main, audio)) + r'''
 #include <atomic>
 #include <cassert>
 #include <deque>
@@ -627,12 +793,12 @@ struct Audio {
     bool service_stopped_ = false, output_resampler_ = true;
     void* opus_decoder_ = this;
     int resets = 0, resampler_resets = 0;
-    bool running = true;
+    bool running = true, fail_start = false;
     int waits = 0, stops = 0;
     bool IsAudioProcessorRunning() const { return running; }
     void EnableVoiceProcessing(bool enable) {
         if (!enable) ++stops;
-        running = enable;
+        running = enable && !fail_start;
     }
     bool IsAfeWakeWord() const { return false; }
     void EnableWakeWordDetection(bool) {}
@@ -652,7 +818,8 @@ struct Audio {
 };
 #define ESP_LOGI(...)
 struct Protocol {
-    int aborts = 0, starts = 0;
+    int aborts = 0, starts = 0, stops = 0;
+    void SendStopListening() { ++stops; }
     void SendStartListening(int) { ++starts; }
     void SendAbortSpeaking(int) { ++aborts; }
 };
@@ -698,12 +865,19 @@ struct App {
     void send(int value) { incoming(std::make_unique<int>(value)); }
 };
 int main() {
+    startup::check();
     listening::check();
     check_playback();
     check_rates();
     uplink::check_encoder();
     wake::check<wake::AfeWakeWord>(4096 * 6);
     wake::check<wake::CustomWakeWord>(4096 * 7);
+    App failed;
+    failed.changed = failed.audio_service_.fail_start = true;
+    failed.audio_service_.running = false;
+    failed.dispatch();
+    assert(failed.state == kDeviceStateIdle && !failed.audio_service_.running);
+    assert(failed.remote.starts == 1 && failed.remote.stops == 1);
     App guarded;
     const Field wrong_type{false, "start"}, number{false, nullptr}, valid{true, "start"};
     const Field no_value{true, nullptr}, unknown{true, "unknown"};
@@ -803,4 +977,4 @@ if __name__ == '__main__':
             flags = ['-std=c++20', '-pthread', str(src), '-o', str(exe)]
         subprocess.run([args.cxx, *flags], check=True, cwd=root)
         subprocess.run([exe], check=True, cwd=root, timeout=15)
-        print('PASS: manual release and wake transitions, AFE/Custom wake clip errors and recovery, invalid TTS state, coalesced and split TTS turns, final playback windows, stop/abort, decoder reset, sample-rate recovery, Opus encoder retry and bounded packet admission')
+        print('PASS: S3 task group and AFE startup rollback/retry, manual release and wake transitions, AFE/Custom wake clip errors and recovery, invalid TTS state, coalesced and split TTS turns, final playback windows, stop/abort, decoder reset, sample-rate recovery, Opus encoder retry and bounded packet admission')

@@ -113,7 +113,8 @@ public:
     ~AudioService();
 
     void Initialize(AudioCodec* codec);
-    void Start();
+    bool Start();
+    bool IsRunning() const { return !service_stopped_; }
     void Stop();
     void EncodeWakeWord();
     std::unique_ptr<AudioStreamPacket> PopWakeWordPacket();
@@ -121,8 +122,8 @@ public:
     bool IsVoiceDetected() const { return voice_detected_; }
     bool IsIdle();
     void WaitForPlaybackQueueEmpty();
-    bool IsWakeWordRunning() const { return xEventGroupGetBits(event_group_) & AS_EVENT_WAKE_WORD_RUNNING; }
-    bool IsAudioProcessorRunning() const { return xEventGroupGetBits(event_group_) & AS_EVENT_AUDIO_PROCESSOR_RUNNING; }
+    bool IsWakeWordRunning() const { return IsRunning() && (xEventGroupGetBits(event_group_) & AS_EVENT_WAKE_WORD_RUNNING); }
+    bool IsAudioProcessorRunning() const { return IsRunning() && (xEventGroupGetBits(event_group_) & AS_EVENT_AUDIO_PROCESSOR_RUNNING); }
     bool IsAfeWakeWord();
 
     void EnableWakeWordDetection(bool enable);
@@ -174,9 +175,6 @@ private:
     EventGroupHandle_t event_group_;
 
     // Audio encode / decode
-    TaskHandle_t audio_input_task_handle_ = nullptr;
-    TaskHandle_t audio_output_task_handle_ = nullptr;
-    TaskHandle_t opus_codec_task_handle_ = nullptr;
     std::mutex audio_queue_mutex_;
     std::condition_variable audio_queue_cv_;
     std::deque<std::unique_ptr<AudioStreamPacket>> audio_decode_queue_;
@@ -206,6 +204,7 @@ private:
     void AudioOutputTask();
     void OpusCodecTask();
     bool EnsureEncoder();
+    bool EnsureAudioProcessor();
     void PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t>&& pcm);
     bool SetDecodeSampleRate(int sample_rate, int frame_duration);
     bool PreparePlaybackPcm(std::vector<int16_t>& pcm);

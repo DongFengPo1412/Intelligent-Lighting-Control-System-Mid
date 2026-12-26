@@ -71,7 +71,10 @@ void Application::Initialize() {
     // Setup the audio service
     auto codec = board.GetAudioCodec();
     audio_service_.Initialize(codec);
-    audio_service_.Start();
+    if (!audio_service_.Start()) {
+        Alert(Lang::Strings::ERROR, "Audio service failed to start");
+        return;
+    }
 
     AudioServiceCallbacks callbacks;
     callbacks.on_send_queue_available = [this]() {
@@ -163,6 +166,7 @@ void Application::Initialize() {
 }
 
 void Application::Run() {
+    if (!audio_service_.IsRunning()) return;
     // Set the priority of the main task to 10
     vTaskPrioritySet(nullptr, 10);
 
@@ -329,6 +333,7 @@ void Application::ActivationTask() {
 
     // Check for new firmware version
     CheckNewVersion();
+    if (!audio_service_.IsRunning()) return;
 
     // Initialize the protocol
     InitializeProtocol();
@@ -896,6 +901,12 @@ void Application::HandleStateChangedEvent() {
                 // Send the start listening command
                 protocol_->SendStartListening(listening_mode_);
                 audio_service_.EnableVoiceProcessing(true);
+                if (!audio_service_.IsAudioProcessorRunning()) {
+                    protocol_->SendStopListening();
+                    play_popup_on_listening_ = false;
+                    SetDeviceState(kDeviceStateIdle);
+                    return;
+                }
             }
 
 #ifdef CONFIG_WAKE_WORD_DETECTION_IN_LISTENING
@@ -1008,8 +1019,11 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
     if (!upgrade_success) {
         // Upgrade failed, restart audio service and continue running
         ESP_LOGE(TAG, "Firmware upgrade failed, restarting audio service and continuing operation...");
-        audio_service_.Start(); // Restart audio service
-        board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER); // Restore power save level
+        board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+        if (!audio_service_.Start()) {
+            Alert(Lang::Strings::ERROR, "Audio service failed to restart");
+            return false;
+        }
         Alert(Lang::Strings::ERROR, Lang::Strings::UPGRADE_FAILED, "circle_xmark", Lang::Sounds::OGG_EXCLAMATION);
         vTaskDelay(pdMS_TO_TICKS(3000));
         return false;

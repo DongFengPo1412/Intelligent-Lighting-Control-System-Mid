@@ -59,7 +59,7 @@ public:
 
     /**
      * Run the main event loop
-     * This function runs in the main task and never returns.
+     * Returns on audio startup failure, otherwise runs in the main task.
      * It handles all events including network, state changes, and user interactions.
      */
     void Run();

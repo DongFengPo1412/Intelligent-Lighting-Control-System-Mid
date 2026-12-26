@@ -11,6 +11,9 @@ AfeAudioProcessor::AfeAudioProcessor()
 }
 
 void AfeAudioProcessor::Initialize(AudioCodec* codec, int frame_duration_ms, srmodel_list_t* models_list) {
+    if (afe_data_) return;
+    if (!event_group_) event_group_ = xEventGroupCreate();
+    if (!event_group_) return;
     codec_ = codec;
     frame_samples_ = frame_duration_ms * 16000 / 1000;
 
@@ -34,10 +37,13 @@ void AfeAudioProcessor::Initialize(AudioCodec* codec, int frame_duration_ms, srm
         models = models_list;
     }
 
-    char* ns_model_name = esp_srmodel_filter(models, ESP_NSNET_PREFIX, NULL);
-    char* vad_model_name = esp_srmodel_filter(models, ESP_VADN_PREFIX, NULL);
+    char* ns_model_name = models ? esp_srmodel_filter(models, ESP_NSNET_PREFIX, NULL) : nullptr;
+    char* vad_model_name = models ? esp_srmodel_filter(models, ESP_VADN_PREFIX, NULL) : nullptr;
     
     afe_config_t* afe_config = afe_config_init(input_format.c_str(), NULL, AFE_TYPE_VC, AFE_MODE_HIGH_PERF);
+    if (!afe_config) return;
+    auto* default_vad = afe_config->vad_model_name;
+    auto* default_ns = afe_config->ns_model_name;
     afe_config->aec_mode = AEC_MODE_VOIP_HIGH_PERF;
     afe_config->vad_mode = VAD_MODE_0;
     afe_config->vad_min_noise_ms = 100;
@@ -65,20 +71,31 @@ void AfeAudioProcessor::Initialize(AudioCodec* codec, int frame_duration_ms, srm
 #endif
 
     afe_iface_ = esp_afe_handle_from_config(afe_config);
-    afe_data_ = afe_iface_->create_from_config(afe_config);
-    
-    xTaskCreate([](void* arg) {
-        auto this_ = (AfeAudioProcessor*)arg;
-        this_->AudioProcessorTask();
-        vTaskDelete(NULL);
-    }, "audio_communication", 4096, this, 3, NULL);
+    afe_data_ = afe_iface_ ? afe_iface_->create_from_config(afe_config) : nullptr;
+    // The replacements belong to the shared model list, not the AFE config.
+    afe_config->vad_model_name = default_vad;
+    afe_config->ns_model_name = default_ns;
+    afe_config_free(afe_config);
+    if (!afe_data_) return;
+
+    if (afe_iface_->get_feed_chunksize(afe_data_) <= 0 ||
+        afe_iface_->get_fetch_chunksize(afe_data_) <= 0 ||
+        xTaskCreate([](void* arg) {
+            auto this_ = (AfeAudioProcessor*)arg;
+            this_->AudioProcessorTask();
+            vTaskDelete(NULL);
+        }, "audio_communication", 4096, this, 3, nullptr) != pdPASS) {
+        afe_iface_->destroy(afe_data_);
+        afe_data_ = nullptr;
+        ESP_LOGE(TAG, "Failed to start audio processor task");
+    }
 }
 
 AfeAudioProcessor::~AfeAudioProcessor() {
     if (afe_data_ != nullptr) {
         afe_iface_->destroy(afe_data_);
     }
-    vEventGroupDelete(event_group_);
+    if (event_group_) vEventGroupDelete(event_group_);
 }
 
 size_t AfeAudioProcessor::GetFeedSize() {
@@ -111,7 +128,7 @@ void AfeAudioProcessor::Start() {
 }
 
 void AfeAudioProcessor::Stop() {
-    xEventGroupClearBits(event_group_, PROCESSOR_RUNNING);
+    if (event_group_) xEventGroupClearBits(event_group_, PROCESSOR_RUNNING);
 
     std::lock_guard<std::mutex> lock(input_buffer_mutex_);
     if (afe_data_ != nullptr) {
