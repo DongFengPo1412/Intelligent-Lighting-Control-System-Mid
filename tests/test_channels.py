@@ -17,13 +17,19 @@ def fixture():
     protocol = (protocols / 'protocol.cc').read_text(encoding='utf-8')
     app = (main / 'application.cc').read_text(encoding='utf-8')
 
-    # Test real open/close logic. No codec, JSON parser, packet processing or
-    # real-time delays are needed for the transport readiness checks.
+    # Test real open/close and ServerHello validation logic. No codec,
+    # socket I/O or real-time delays are needed for these checks.
     udp = block(mqtt, 'bool MqttProtocol::OpenAudioChannel()')
     packet = block(udp, '->OnMessage(')
+    try_char_to_hex = mqtt[mqtt.index('static inline bool TryCharToHex'):
+                           mqtt.index('std::string MqttProtocol::DecodeHexString')]
     source = r'''
 #include <atomic>
 #include <cassert>
+#include <cctype>
+#include <climits>
+#include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <deque>
 #include <memory>
@@ -31,6 +37,8 @@ def fixture():
 #include <string>
 #include <chrono>
 #include <cstring>
+#include <utility>
+#include <vector>
 #define ESP_LOGI(...)
 #define ESP_LOGE(...)
 #define ESP_LOGW(...)
@@ -85,6 +93,8 @@ struct Udp {
 };
 struct Mqtt {
     static inline Mqtt* current=nullptr;
+    static inline int next_id=0;
+    int id=++next_id;
     bool online=false;
     std::function<void()> connected, disconnected;
     std::function<void(const std::string&, const std::string&)> message;
@@ -127,20 +137,160 @@ struct Board {
     auto CreateWebSocket(int) { return std::make_unique<WebSocket>(); }
 };
 struct AudioStreamPacket {};
-struct cJSON { const char* valuestring; int valueint; };
+struct mbedtls_aes_context { unsigned char key[16]{}; bool initialized=false; };
+void mbedtls_aes_init(mbedtls_aes_context* ctx) { ctx->initialized=true; }
+int mbedtls_aes_setkey_enc(mbedtls_aes_context* ctx, const unsigned char* key, unsigned int keybits) {
+    if (!ctx || !key || keybits != 128) return -1;
+    std::memcpy(ctx->key, key, 16);
+    return 0;
+}
+struct cJSON {
+    enum Type { Invalid=0, Null=1, False=2, True=4, Number=8, String=16, Array=32, Object=64 };
+    int type=String;
+    const char* valuestring=nullptr;
+    int valueint=0;
+    double valuedouble=0.0;
+    std::string storage;
+    std::string key;
+    std::vector<std::unique_ptr<cJSON>> children;
+    bool allocated=false;
+};
+namespace JsonTest {
+void skip_ws(const char*& p) {
+    while (*p && (*p==' ' || *p=='\t' || *p=='\r' || *p=='\n')) ++p;
+}
+bool parse_string(const char*& p, std::string& out) {
+    if (*p!='"') return false;
+    ++p;
+    out.clear();
+    while (*p && *p!='"') {
+        if (*p=='\\' && p[1]) ++p;
+        out.push_back(*p++);
+    }
+    if (*p!='"') return false;
+    ++p;
+    return true;
+}
+std::unique_ptr<cJSON> parse_value(const char*& p);
+std::unique_ptr<cJSON> parse_array(const char*& p) {
+    auto node=std::make_unique<cJSON>();
+    node->type=cJSON::Array; node->allocated=true;
+    ++p; skip_ws(p);
+    if (*p==']') { ++p; return node; }
+    while (true) {
+        auto item=parse_value(p);
+        if (!item) return nullptr;
+        node->children.push_back(std::move(item));
+        skip_ws(p);
+        if (*p==',') { ++p; skip_ws(p); continue; }
+        if (*p==']') { ++p; return node; }
+        return nullptr;
+    }
+}
+std::unique_ptr<cJSON> parse_object(const char*& p) {
+    auto node=std::make_unique<cJSON>();
+    node->type=cJSON::Object; node->allocated=true;
+    ++p; skip_ws(p);
+    if (*p=='}') { ++p; return node; }
+    while (true) {
+        std::string k;
+        if (!parse_string(p, k)) return nullptr;
+        skip_ws(p);
+        if (*p!=':') return nullptr;
+        ++p; skip_ws(p);
+        auto val=parse_value(p);
+        if (!val) return nullptr;
+        val->key=std::move(k);
+        node->children.push_back(std::move(val));
+        skip_ws(p);
+        if (*p==',') { ++p; skip_ws(p); continue; }
+        if (*p=='}') { ++p; return node; }
+        return nullptr;
+    }
+}
+std::unique_ptr<cJSON> parse_value(const char*& p) {
+    skip_ws(p);
+    if (*p=='{') return parse_object(p);
+    if (*p=='[') return parse_array(p);
+    if (*p=='"') {
+        auto node=std::make_unique<cJSON>();
+        node->type=cJSON::String; node->allocated=true;
+        if (!parse_string(p, node->storage)) return nullptr;
+        node->valuestring=node->storage.c_str();
+        return node;
+    }
+    if (std::strncmp(p, "null", 4)==0 && !std::isalnum((unsigned char)p[4])) {
+        p+=4;
+        auto node=std::make_unique<cJSON>();
+        node->type=cJSON::Null; node->allocated=true;
+        return node;
+    }
+    if (std::strncmp(p, "true", 4)==0 && !std::isalnum((unsigned char)p[4])) {
+        p+=4;
+        auto node=std::make_unique<cJSON>();
+        node->type=cJSON::True; node->valueint=1; node->allocated=true;
+        return node;
+    }
+    if (std::strncmp(p, "false", 5)==0 && !std::isalnum((unsigned char)p[5])) {
+        p+=5;
+        auto node=std::make_unique<cJSON>();
+        node->type=cJSON::False; node->valueint=0; node->allocated=true;
+        return node;
+    }
+    if (*p=='-' || std::isdigit((unsigned char)*p)) {
+        char* end=nullptr;
+        double d=std::strtod(p, &end);
+        if (end==p) return nullptr;
+        p=end;
+        auto node=std::make_unique<cJSON>();
+        node->type=cJSON::Number; node->allocated=true;
+        node->valuedouble=d;
+        if (d>=static_cast<double>(INT_MAX)) node->valueint=INT_MAX;
+        else if (d<=static_cast<double>(INT_MIN)) node->valueint=INT_MIN;
+        else node->valueint=static_cast<int>(d);
+        return node;
+    }
+    return nullptr;
+}
+}
 cJSON* cJSON_ParseWithLength(const char* s,size_t) {
-    static cJSON root; root.valuestring=s; return &root;
+    if (!s) return nullptr;
+    const char* p=s;
+    JsonTest::skip_ws(p);
+    if (*p=='{' || *p=='[' || *p=='"' || std::isdigit((unsigned char)*p) ||
+        (*p=='-' && std::isdigit((unsigned char)p[1])) ||
+        std::strcmp(p, "null")==0 || std::strcmp(p, "true")==0 || std::strcmp(p, "false")==0) {
+        auto parsed=JsonTest::parse_value(p);
+        if (!parsed) return nullptr;
+        JsonTest::skip_ws(p);
+        if (*p!='\0') return nullptr;
+        return parsed.release();
+    }
+    static cJSON root;
+    root.type=cJSON::Object;
+    root.valuestring=s;
+    root.allocated=false;
+    return &root;
 }
 cJSON* cJSON_Parse(const char* s) { return cJSON_ParseWithLength(s,0); }
 cJSON* cJSON_GetObjectItem(const cJSON* obj, std::string key) {
-    static cJSON hello{"hello"}, transport{"websocket"}, message{"tts"}, tool{"mcp"};
+    if (!obj) return nullptr;
+    if (obj->allocated) {
+        if (obj->type!=cJSON::Object) return nullptr;
+        for (const auto& child : obj->children) {
+            if (child->key==key) return child.get();
+        }
+        return nullptr;
+    }
+    static cJSON hello{cJSON::String,"hello"}, transport{cJSON::String,"websocket"},
+                 message{cJSON::String,"tts"}, tool{cJSON::String,"mcp"}, ws_sid{cJSON::String};
     if (obj->valuestring[0]=='#' && key=="type") return &tool;
     if (obj->valuestring[0]=='!' && key=="session_id") {
-        static cJSON sid{};
+        static cJSON sid{cJSON::String};
         sid.valuestring=obj->valuestring+1;
         return obj->valuestring[1] ? &sid : nullptr;
     }
-    static cJSON bye{"goodbye"}, session{};
+    static cJSON bye{cJSON::String,"goodbye"}, session{cJSON::String};
     if (obj->valuestring[0]=='-') {
         if (key=="type") return &bye;
         if (key=="session_id" && obj->valuestring[1]) { session.valuestring=obj->valuestring+1; return &session; }
@@ -148,13 +298,15 @@ cJSON* cJSON_GetObjectItem(const cJSON* obj, std::string key) {
     }
     if (key=="type") return obj->valuestring[0]=='!' ? &message : &hello;
     if (key=="transport") return &transport;
-    if (key=="session_id") return const_cast<cJSON*>(obj);
+    if (key=="session_id") { ws_sid.valuestring=obj->valuestring; return &ws_sid; }
     return nullptr;
 }
-bool cJSON_IsObject(const cJSON*) { return false; }
-bool cJSON_IsNumber(const cJSON*) { return false; }
-bool cJSON_IsString(const cJSON* v) { return v!=nullptr; }
-void cJSON_Delete(cJSON*) {}
+bool cJSON_IsObject(const cJSON* v) { return v!=nullptr && v->type==cJSON::Object; }
+bool cJSON_IsNumber(const cJSON* v) { return v!=nullptr && v->type==cJSON::Number; }
+bool cJSON_IsString(const cJSON* v) { return v!=nullptr && v->type==cJSON::String; }
+bool cJSON_IsNull(const cJSON* v) { return v!=nullptr && v->type==cJSON::Null; }
+void cJSON_Delete(cJSON* v) { if (v && v->allocated) delete v; }
+''' + try_char_to_hex + r'''
 struct Protocol {
     bool error_occurred_=false;
     std::string session_id_;
@@ -164,24 +316,26 @@ struct Protocol {
     std::function<void(const cJSON*)> on_incoming_json_;
     std::function<void()> on_connected_, on_disconnected_;
     bool IsTimeout() const ''' + block(protocol, 'bool Protocol::IsTimeout') + r'''
-    void SetError(const std::string&) { error_occurred_=true; }
+    std::string error;
+    void SetError(const std::string& text) { error=text; error_occurred_=true; }
     virtual bool OpenAudioChannel()=0;
     virtual bool IsAudioChannelOpened() const=0;
 };
 struct MqttProtocol:Protocol {
     int event_group_handle_=2, reconnect_timer_=0;
-    std::string publish_topic_, udp_server_;
-    int udp_port_=0;
+    std::string publish_topic_;
     std::shared_ptr<std::atomic<bool>> alive_=std::make_shared<std::atomic<bool>>(true);
     ''' + mqtt_header[mqtt_header.index('std::shared_ptr<std::atomic<bool>> client_alive_'):
                       mqtt_header.index('mbedtls_aes_context')] + r'''
+    mbedtls_aes_context aes_ctx_{};
+    std::string aes_nonce_;
+    std::string udp_server_;
+    int udp_port_=0;
+    uint32_t local_sequence_=0;
+    uint32_t remote_sequence_=0;
     std::string GetHelloMessage() { return "hello"; }
-    void ParseServerHello(const cJSON* root) {
-        session_id_=root->valuestring;
-        awaiting_hello_=false;
-        last_incoming_time_=std::chrono::steady_clock::now();
-        xEventGroupSetBits(event_group_handle_, MQTT_PROTOCOL_SERVER_HELLO_EVENT);
-    }
+    std::string DecodeHexString(const std::string& hex_string) ''' + block(mqtt, 'std::string MqttProtocol::DecodeHexString') + r'''
+    bool ParseServerHello(const cJSON* root) ''' + block(mqtt, 'bool MqttProtocol::ParseServerHello') + r'''
     bool StartMqttClient(bool report_error) ''' + block(mqtt, 'bool MqttProtocol::StartMqttClient') + r'''
     bool SendText(const std::string& text) ''' + block(mqtt, 'bool MqttProtocol::SendText') + r'''
     bool OpenAudioChannel() override ''' + udp.replace(packet, '{}') + r'''
@@ -218,7 +372,11 @@ int main() {
     auto& queue=Application::GetInstance();
     int retired=0;
     mqtt.on_audio_channel_closed_=[&]{ ++retired; };
-    auto hello=[] { Mqtt::current->message("", "a"); };
+    auto mqtt_hello=[](const std::string& sid) {
+        return std::string(R"({"type":"hello","transport":"udp","session_id":")") + sid +
+               R"(","udp":{"server":"127.0.0.1","port":8888,"key":"00112233445566778899aabbccddeeff","nonce":"ffeeddccbbaa99887766554433221100"}})";
+    };
+    auto hello=[&] { Mqtt::current->message("", mqtt_hello("a")); };
     during_wait=hello;
     for (bool missing : {true,false}) {
         Board::GetInstance().no_udp=missing;
@@ -276,13 +434,13 @@ int main() {
     during_wait={};
     assert(!mqtt.OpenAudioChannel());
     auto stale=*Mqtt::current;
-    during_wait=[&]{ stale.message("", "old"); };
+    during_wait=[&]{ stale.message("", mqtt_hello("old")); };
     assert(!mqtt.OpenAudioChannel() && mqtt.session_id_.empty());
     during_wait=[&]{ xEventGroupSetBits(mqtt.event_group_handle_, MQTT_PROTOCOL_SERVER_HELLO_EVENT); };
     assert(!mqtt.OpenAudioChannel() && !Udp::live);
-    during_wait=[&]{ stale.drop(); Mqtt::current->message("", "new"); stale.message("", "old"); };
+    during_wait=[&]{ stale.drop(); Mqtt::current->message("", mqtt_hello("new")); stale.message("", mqtt_hello("old")); };
     assert(mqtt.OpenAudioChannel());
-    Mqtt::current->message("", "duplicate");
+    Mqtt::current->message("", mqtt_hello("duplicate"));
     queue.drain();
     assert(mqtt.IsAudioChannelOpened() && mqtt.session_id_=="new");
     Mqtt::current->message("", "-");
@@ -311,7 +469,7 @@ int main() {
     Mqtt::current->message("", "!");
     Mqtt::current->message("", "#");
     assert(replies==2 && tools==1);
-    during_wait=[] { Mqtt::current->message("", "b"); };
+    during_wait=[&] { Mqtt::current->message("", mqtt_hello("b")); };
     assert(mqtt.OpenAudioChannel());
     auto previous=mqtt.last_incoming_time_;
     Mqtt::current->message("", "!a");
@@ -323,6 +481,70 @@ int main() {
     Mqtt::current->message("", "!b");
     queue.drain();
     assert(replies==3 && !Udp::live);
+    during_wait={};
+
+    // Malformed or incomplete MQTT server hellos must fail atomically and recover on retry.
+    const char* bad_hellos[] = {
+        "{bad",
+        "[]",
+        R"({"type":"hello","udp":{"server":"127.0.0.1","port":8888,"key":"00112233445566778899aabbccddeeff","nonce":"ffeeddccbbaa99887766554433221100"}})",
+        R"({"type":"hello","transport":123,"udp":{"server":"127.0.0.1","port":8888,"key":"00112233445566778899aabbccddeeff","nonce":"ffeeddccbbaa99887766554433221100"}})",
+        R"({"type":"hello","transport":"websocket","udp":{"server":"127.0.0.1","port":8888,"key":"00112233445566778899aabbccddeeff","nonce":"ffeeddccbbaa99887766554433221100"}})",
+        R"({"type":"hello","transport":"udp","session_id":123,"udp":{"server":"127.0.0.1","port":8888,"key":"00112233445566778899aabbccddeeff","nonce":"ffeeddccbbaa99887766554433221100"}})",
+        R"({"type":"hello","transport":"udp","audio_params":[],"udp":{"server":"127.0.0.1","port":8888,"key":"00112233445566778899aabbccddeeff","nonce":"ffeeddccbbaa99887766554433221100"}})",
+        R"({"type":"hello","transport":"udp","audio_params":{"sample_rate":0},"udp":{"server":"127.0.0.1","port":8888,"key":"00112233445566778899aabbccddeeff","nonce":"ffeeddccbbaa99887766554433221100"}})",
+        R"({"type":"hello","transport":"udp","audio_params":{"frame_duration":30},"udp":{"server":"127.0.0.1","port":8888,"key":"00112233445566778899aabbccddeeff","nonce":"ffeeddccbbaa99887766554433221100"}})",
+        R"({"type":"hello","transport":"udp","audio_params":{"sample_rate":48001},"udp":{"server":"127.0.0.1","port":8888,"key":"00112233445566778899aabbccddeeff","nonce":"ffeeddccbbaa99887766554433221100"}})",
+        R"({"type":"hello","transport":"udp","audio_params":{"format":"pcm"},"udp":{"server":"127.0.0.1","port":8888,"key":"00112233445566778899aabbccddeeff","nonce":"ffeeddccbbaa99887766554433221100"}})",
+        R"({"type":"hello","transport":"udp","audio_params":{"channels":2},"udp":{"server":"127.0.0.1","port":8888,"key":"00112233445566778899aabbccddeeff","nonce":"ffeeddccbbaa99887766554433221100"}})",
+        R"({"type":"hello","transport":"udp","audio_params":{"sample_rate":16000.5},"udp":{"server":"127.0.0.1","port":8888,"key":"00112233445566778899aabbccddeeff","nonce":"ffeeddccbbaa99887766554433221100"}})",
+        R"({"type":"hello","transport":"udp","audio_params":{"frame_duration":"60"},"udp":{"server":"127.0.0.1","port":8888,"key":"00112233445566778899aabbccddeeff","nonce":"ffeeddccbbaa99887766554433221100"}})",
+        R"({"type":"hello","transport":"udp","session_id":"polluted"})",
+        R"({"type":"hello","transport":"udp","udp":[]})",
+        R"({"type":"hello","transport":"udp","udp":{"server":"","port":8888,"key":"00112233445566778899aabbccddeeff","nonce":"ffeeddccbbaa99887766554433221100"}})",
+        R"({"type":"hello","transport":"udp","udp":{"server":"127.0.0.1","port":0,"key":"00112233445566778899aabbccddeeff","nonce":"ffeeddccbbaa99887766554433221100"}})",
+        R"({"type":"hello","transport":"udp","udp":{"server":"127.0.0.1","port":65536,"key":"00112233445566778899aabbccddeeff","nonce":"ffeeddccbbaa99887766554433221100"}})",
+        R"({"type":"hello","transport":"udp","udp":{"server":"127.0.0.1","port":"8888","key":"00112233445566778899aabbccddeeff","nonce":"ffeeddccbbaa99887766554433221100"}})",
+        R"({"type":"hello","transport":"udp","udp":{"server":"127.0.0.1","port":8888,"key":"0011","nonce":"ffeeddccbbaa99887766554433221100"}})",
+        R"({"type":"hello","transport":"udp","udp":{"server":"127.0.0.1","port":8888,"key":"00112233445566778899aabbccddeefg","nonce":"ffeeddccbbaa99887766554433221100"}})",
+        R"({"type":"hello","transport":"udp","session_id":"polluted","audio_params":{"sample_rate":48000,"frame_duration":20},"udp":{"server":"9.9.9.9","port":9999,"key":"00112233445566778899aabbccddeeff","nonce":"bad"}})",
+        R"({"type":"hello","transport":"udp","udp":{"server":"127.0.0.1","port":8888,"key":"00112233445566778899aabbccddeeff"}})"
+    };
+    for (const char* payload : bad_hellos) {
+        const auto prev_server = mqtt.udp_server_;
+        const int prev_port = mqtt.udp_port_;
+        const auto prev_nonce = mqtt.aes_nonce_;
+        const auto prev_incoming = mqtt.last_incoming_time_;
+        const int prev_client_id = Mqtt::current->id;
+        during_wait=[&] { Mqtt::current->message("", payload); };
+        assert(!mqtt.OpenAudioChannel());
+        assert(mqtt.error_occurred_ && mqtt.replace_client_);
+        // Only a parsed hello can reject the handshake immediately.
+        assert(mqtt.error == (std::strstr(payload, "\"hello\"") ? "failed" : "timeout"));
+        assert(!Udp::live && mqtt.session_id_.empty());
+        assert(mqtt.server_sample_rate_==24000 && mqtt.server_frame_duration_==60);
+        assert(mqtt.udp_server_==prev_server && mqtt.udp_port_==prev_port && mqtt.aes_nonce_==prev_nonce);
+        assert(mqtt.last_incoming_time_==prev_incoming);
+        // A fresh retry retires the previous client and succeeds cleanly.
+        during_wait=[&] {
+            assert(Mqtt::current->id != prev_client_id);
+            Mqtt::current->message("", R"({"type":"hello","transport":"udp","audio_params":{"format":"opus","sample_rate":16000,"frame_duration":20},"udp":{"server":"10.0.0.2","port":65535,"key":"00112233445566778899AABBCCDDEEFF","nonce":"FFEEDDCCBBAA99887766554433221100"}})");
+        };
+        assert(mqtt.OpenAudioChannel());
+        assert(mqtt.IsAudioChannelOpened() && mqtt.session_id_.empty());
+        assert(mqtt.server_sample_rate_==16000 && mqtt.server_frame_duration_==20);
+        assert(mqtt.udp_server_=="10.0.0.2" && mqtt.udp_port_==65535 && mqtt.aes_nonce_.size()==16);
+        mqtt.CloseAudioChannel();
+        assert(!Udp::live);
+    }
+    // Optional fields omitted or explicitly null remain compatible.
+    during_wait=[&] {
+        Mqtt::current->message("", R"({"type":"hello","transport":"udp","session_id":null,"audio_params":null,"udp":{"server":"10.0.0.3","port":1,"key":"00112233445566778899aabbccddeeff","nonce":"ffeeddccbbaa99887766554433221100"}})");
+    };
+    assert(mqtt.OpenAudioChannel());
+    assert(mqtt.session_id_.empty() && mqtt.server_sample_rate_==24000 && mqtt.server_frame_duration_==60);
+    assert(mqtt.udp_server_=="10.0.0.3" && mqtt.udp_port_==1);
+    mqtt.CloseAudioChannel();
     during_wait={};
 
     Callbacks old;
@@ -381,4 +603,4 @@ if __name__ == '__main__':
             flags = ['-std=c++20', '-pthread', str(src), '-o', str(exe)]
         subprocess.run([compiler, *flags], check=True, cwd=root)
         subprocess.run([exe], check=True, cwd=root, timeout=15)
-        print('PASS: UDP readiness, MQTT disconnects, expiry and retries, deferred closes, TTS session filtering, independent MCP, WebSocket callback lifetime')
+        print('PASS: UDP readiness, MQTT hello validation and atomic retries, MQTT disconnects, expiry and retries, deferred closes, TTS session filtering, independent MCP, WebSocket callback lifetime')

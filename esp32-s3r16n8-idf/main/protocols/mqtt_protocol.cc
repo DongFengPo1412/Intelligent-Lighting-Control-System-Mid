@@ -5,6 +5,7 @@
 
 #include <esp_log.h>
 #include <cstring>
+#include <utility>
 #include <arpa/inet.h>
 #include "assets/lang_config.h"
 
@@ -134,7 +135,13 @@ bool MqttProtocol::StartMqttClient(bool report_error) {
 
         if (strcmp(type->valuestring, "hello") == 0) {
             std::lock_guard<std::mutex> lock(session_mutex_);
-            if (*client && generation == channel_generation_ && awaiting_hello_) ParseServerHello(root);
+            if (*client && generation == channel_generation_ && awaiting_hello_) {
+                hello_rejected_ = !ParseServerHello(root);
+                awaiting_hello_ = false;
+                xEventGroupSetBits(event_group_handle_, MQTT_PROTOCOL_SERVER_HELLO_EVENT);
+            }
+            cJSON_Delete(root);
+            return;
         } else if (strcmp(type->valuestring, "goodbye") == 0) {
             auto id = cJSON_GetObjectItem(root, "session_id");
             if (!id || cJSON_IsString(id)) {
@@ -280,10 +287,12 @@ bool MqttProtocol::OpenAudioChannel() {
         server_frame_duration_ = 60;
         xEventGroupClearBits(event_group_handle_, MQTT_PROTOCOL_SERVER_HELLO_EVENT);
         awaiting_hello_ = true;
+        hello_rejected_ = false;
     }
     if (!SendText(GetHelloMessage())) {
         std::lock_guard<std::mutex> lock(session_mutex_);
         awaiting_hello_ = false;
+        hello_rejected_ = false;
         replace_client_ = true;
         return false;
     }
@@ -291,11 +300,14 @@ bool MqttProtocol::OpenAudioChannel() {
     auto bits = xEventGroupWaitBits(event_group_handle_, MQTT_PROTOCOL_SERVER_HELLO_EVENT,
                                     pdTRUE, pdFALSE, pdMS_TO_TICKS(10000));
     bool hello_received;
+    bool hello_rejected;
     {
         std::lock_guard<std::mutex> lock(session_mutex_);
         // A wakeup without a parsed reply cannot complete this handshake.
-        hello_received = (bits & MQTT_PROTOCOL_SERVER_HELLO_EVENT) && !awaiting_hello_;
+        hello_received = (bits & MQTT_PROTOCOL_SERVER_HELLO_EVENT) && !awaiting_hello_ && !hello_rejected_;
+        hello_rejected = hello_rejected_;
         awaiting_hello_ = false;
+        hello_rejected_ = false;
     }
     if (interrupted_ || !mqtt_->IsConnected()) {
         replace_client_ = true;
@@ -305,7 +317,8 @@ bool MqttProtocol::OpenAudioChannel() {
     if (!hello_received) {
         // A hello carries no request ID. Retire this MQTT client before retry.
         replace_client_ = true;
-        SetError(Lang::Strings::SERVER_TIMEOUT);
+        if (hello_rejected) ESP_LOGE(TAG, "Invalid audio channel parameters in server hello");
+        SetError(hello_rejected ? Lang::Strings::SERVER_NOT_CONNECTED : Lang::Strings::SERVER_TIMEOUT);
         return false;
     }
 
@@ -323,7 +336,8 @@ bool MqttProtocol::OpenAudioChannel() {
          * |type 1u|flags 1u|payload_len 2u|ssrc 4u|timestamp 4u|sequence 4u|
          * |payload payload_len|
          */
-        if (data.size() < sizeof(aes_nonce_)) {
+        // The negotiated header is 16 bytes, independent of the size of std::string.
+        if (data.size() <= aes_nonce_.size()) {
             ESP_LOGE(TAG, "Invalid audio packet size: %u", data.size());
             return;
         }
@@ -406,69 +420,103 @@ std::string MqttProtocol::GetHelloMessage() {
     return message;
 }
 
-void MqttProtocol::ParseServerHello(const cJSON* root) {
+bool MqttProtocol::ParseServerHello(const cJSON* root) {
+    // Publish session state only after the complete reply matches our mono Opus path.
+    auto present = [](const cJSON* v) { return v && !cJSON_IsNull(v); };
+    auto integer = [](const cJSON* v) {
+        return cJSON_IsNumber(v) && v->valuedouble == static_cast<double>(v->valueint);
+    };
+    auto text = [](const cJSON* v) { return cJSON_IsString(v) && v->valuestring; };
+    if (!cJSON_IsObject(root)) return false;
+
     auto transport = cJSON_GetObjectItem(root, "transport");
-    if (transport == nullptr || strcmp(transport->valuestring, "udp") != 0) {
-        ESP_LOGE(TAG, "Unsupported transport: %s", transport->valuestring);
-        return;
-    }
+    auto session = cJSON_GetObjectItem(root, "session_id");
+    if (!text(transport) || strcmp(transport->valuestring, "udp") != 0 ||
+        (present(session) && !text(session))) return false;
 
-    auto session_id = cJSON_GetObjectItem(root, "session_id");
-    if (cJSON_IsString(session_id)) {
-        session_id_ = session_id->valuestring;
-        ESP_LOGI(TAG, "Session ID: %s", session_id_.c_str());
-    }
+    auto audio = cJSON_GetObjectItem(root, "audio_params");
+    if (present(audio) && !cJSON_IsObject(audio)) return false;
+    auto format = cJSON_GetObjectItem(audio, "format");
+    auto channels = cJSON_GetObjectItem(audio, "channels");
+    auto rate = cJSON_GetObjectItem(audio, "sample_rate");
+    auto duration = cJSON_GetObjectItem(audio, "frame_duration");
+    if ((present(format) && (!text(format) || strcmp(format->valuestring, "opus") != 0)) ||
+        (present(channels) && (!integer(channels) || channels->valueint != 1)) ||
+        (present(rate) && !integer(rate)) || (present(duration) && !integer(duration))) return false;
 
-    // Get sample rate from hello message
-    auto audio_params = cJSON_GetObjectItem(root, "audio_params");
-    if (cJSON_IsObject(audio_params)) {
-        auto sample_rate = cJSON_GetObjectItem(audio_params, "sample_rate");
-        if (cJSON_IsNumber(sample_rate)) {
-            server_sample_rate_ = sample_rate->valueint;
-        }
-        auto frame_duration = cJSON_GetObjectItem(audio_params, "frame_duration");
-        if (cJSON_IsNumber(frame_duration)) {
-            server_frame_duration_ = frame_duration->valueint;
-        }
+    const int sample_rate = present(rate) ? rate->valueint : 24000;
+    const int frame_ms = present(duration) ? duration->valueint : 60;
+    switch (sample_rate) {
+        case 8000: case 12000: case 16000: case 24000: case 48000: break;
+        default: return false;
+    }
+    // Integer durations mapped by AS_OPUS_GET_FRAME_DRU_ENUM in audio_service.h.
+    switch (frame_ms) {
+        case 5: case 10: case 20: case 40: case 60: case 80: case 100: case 120: break;
+        default: return false;
     }
 
     auto udp = cJSON_GetObjectItem(root, "udp");
-    if (!cJSON_IsObject(udp)) {
-        ESP_LOGE(TAG, "UDP is not specified");
-        return;
-    }
-    udp_server_ = cJSON_GetObjectItem(udp, "server")->valuestring;
-    udp_port_ = cJSON_GetObjectItem(udp, "port")->valueint;
-    auto key = cJSON_GetObjectItem(udp, "key")->valuestring;
-    auto nonce = cJSON_GetObjectItem(udp, "nonce")->valuestring;
+    if (!cJSON_IsObject(udp)) return false;
+    auto server = cJSON_GetObjectItem(udp, "server");
+    auto port = cJSON_GetObjectItem(udp, "port");
+    auto key = cJSON_GetObjectItem(udp, "key");
+    auto nonce = cJSON_GetObjectItem(udp, "nonce");
+    if (!text(server) || !server->valuestring[0] || !integer(port) ||
+        port->valueint < 1 || port->valueint > 65535 ||
+        !text(key) || strlen(key->valuestring) != 32 ||
+        !text(nonce) || strlen(nonce->valuestring) != 32) return false;
 
-    // auto encryption = cJSON_GetObjectItem(udp, "encryption")->valuestring;
-    // ESP_LOGI(TAG, "UDP server: %s, port: %d, encryption: %s", udp_server_.c_str(), udp_port_, encryption);
-    aes_nonce_ = DecodeHexString(nonce);
+    const auto decoded_key = DecodeHexString(key->valuestring);
+    auto decoded_nonce = DecodeHexString(nonce->valuestring);
+    if (decoded_key.size() != 16 || decoded_nonce.size() != 16) return false;
+
     mbedtls_aes_init(&aes_ctx_);
-    mbedtls_aes_setkey_enc(&aes_ctx_, (const unsigned char*)DecodeHexString(key).c_str(), 128);
+    if (mbedtls_aes_setkey_enc(&aes_ctx_, reinterpret_cast<const unsigned char*>(decoded_key.data()), 128) != 0) {
+        return false;
+    }
+    session_id_ = present(session) ? session->valuestring : "";
+    server_sample_rate_ = sample_rate;
+    server_frame_duration_ = frame_ms;
+    udp_server_ = server->valuestring;
+    udp_port_ = port->valueint;
+    aes_nonce_ = std::move(decoded_nonce);
     local_sequence_ = 0;
     remote_sequence_ = 0;
-    awaiting_hello_ = false;
     last_incoming_time_ = std::chrono::steady_clock::now();
-    xEventGroupSetBits(event_group_handle_, MQTT_PROTOCOL_SERVER_HELLO_EVENT);
+    return true;
 }
 
-static const char hex_chars[] = "0123456789ABCDEF";
 // 辅助函数，将单个十六进制字符转换为对应的数值
-static inline uint8_t CharToHex(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    return 0;  // 对于无效输入，返回0
+static inline bool TryCharToHex(char c, uint8_t& value) {
+    if (c >= '0' && c <= '9') {
+        value = static_cast<uint8_t>(c - '0');
+        return true;
+    }
+    if (c >= 'A' && c <= 'F') {
+        value = static_cast<uint8_t>(c - 'A' + 10);
+        return true;
+    }
+    if (c >= 'a' && c <= 'f') {
+        value = static_cast<uint8_t>(c - 'a' + 10);
+        return true;
+    }
+    return false;
 }
 
 std::string MqttProtocol::DecodeHexString(const std::string& hex_string) {
+    if (hex_string.size() % 2 != 0) {
+        return {};
+    }
     std::string decoded;
     decoded.reserve(hex_string.size() / 2);
     for (size_t i = 0; i < hex_string.size(); i += 2) {
-        char byte = (CharToHex(hex_string[i]) << 4) | CharToHex(hex_string[i + 1]);
-        decoded.push_back(byte);
+        uint8_t hi = 0;
+        uint8_t lo = 0;
+        if (!TryCharToHex(hex_string[i], hi) || !TryCharToHex(hex_string[i + 1], lo)) {
+            return {};
+        }
+        decoded.push_back(static_cast<char>((hi << 4) | lo));
     }
     return decoded;
 }

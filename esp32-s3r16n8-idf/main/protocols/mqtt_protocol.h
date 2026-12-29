@@ -49,6 +49,7 @@ private:
     std::atomic<bool> interrupted_{false};
     mutable std::mutex session_mutex_;
     bool awaiting_hello_ = false;
+    bool hello_rejected_ = false;
     bool accepting_tts_ = false;  // Protected by session_mutex_ together with session_id_.
     bool replace_client_ = false;
     std::mutex channel_mutex_;
@@ -63,7 +64,7 @@ private:
     esp_timer_handle_t reconnect_timer_;
 
     bool StartMqttClient(bool report_error=false);
-    void ParseServerHello(const cJSON* root);
+    bool ParseServerHello(const cJSON* root);
     std::string DecodeHexString(const std::string& hex_string);
 
     bool SendText(const std::string& text) override;
