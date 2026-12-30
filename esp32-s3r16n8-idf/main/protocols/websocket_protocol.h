@@ -32,6 +32,8 @@ private:
         std::recursive_mutex mutex;
         bool active = true;
         bool opened = false;
+        bool awaiting_hello = true;
+        bool hello_rejected = false;
     };
     std::atomic<std::shared_ptr<Attempt>> attempt_;
     void ResetSocket(bool notify = false);
@@ -39,7 +41,7 @@ private:
     std::unique_ptr<WebSocket> websocket_;
     int version_ = 1;
 
-    void ParseServerHello(const cJSON* root);
+    bool ParseServerHello(const cJSON* root);
     bool SendText(const std::string& text) override;
     std::string GetHelloMessage();
 };

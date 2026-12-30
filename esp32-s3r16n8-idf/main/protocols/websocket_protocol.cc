@@ -140,56 +140,83 @@ bool WebsocketProtocol::OpenAudioChannel() {
         std::lock_guard<std::recursive_mutex> lock(attempt->mutex);
         if (!attempt->active) return;
         if (binary) {
-            if (on_incoming_audio_ != nullptr) {
-                if (version_ == 2) {
-                    BinaryProtocol2* bp2 = (BinaryProtocol2*)data;
-                    bp2->version = ntohs(bp2->version);
-                    bp2->type = ntohs(bp2->type);
-                    bp2->timestamp = ntohl(bp2->timestamp);
-                    bp2->payload_size = ntohl(bp2->payload_size);
-                    auto payload = (uint8_t*)bp2->payload;
-                    on_incoming_audio_(std::make_unique<AudioStreamPacket>(AudioStreamPacket{
-                        .sample_rate = server_sample_rate_,
-                        .frame_duration = server_frame_duration_,
-                        .timestamp = bp2->timestamp,
-                        .payload = std::vector<uint8_t>(payload, payload + bp2->payload_size)
-                    }));
-                } else if (version_ == 3) {
-                    BinaryProtocol3* bp3 = (BinaryProtocol3*)data;
-                    bp3->type = bp3->type;
-                    bp3->payload_size = ntohs(bp3->payload_size);
-                    auto payload = (uint8_t*)bp3->payload;
-                    on_incoming_audio_(std::make_unique<AudioStreamPacket>(AudioStreamPacket{
-                        .sample_rate = server_sample_rate_,
-                        .frame_duration = server_frame_duration_,
-                        .timestamp = 0,
-                        .payload = std::vector<uint8_t>(payload, payload + bp3->payload_size)
-                    }));
-                } else {
-                    on_incoming_audio_(std::make_unique<AudioStreamPacket>(AudioStreamPacket{
-                        .sample_rate = server_sample_rate_,
-                        .frame_duration = server_frame_duration_,
-                        .timestamp = 0,
-                        .payload = std::vector<uint8_t>((uint8_t*)data, (uint8_t*)data + len)
-                    }));
+            if (!data || len == 0 || attempt->awaiting_hello || attempt->hello_rejected) {
+                ESP_LOGE(TAG, "Empty or premature audio payload: %u", static_cast<unsigned>(len));
+                return;
+            }
+            const uint8_t* payload = nullptr;
+            size_t payload_size = 0;
+            uint32_t timestamp = 0;
+            if (version_ == 2 || version_ == 3) {
+                uint16_t msg_type = 0;
+                const size_t header_size = (version_ == 2) ? sizeof(BinaryProtocol2) : sizeof(BinaryProtocol3);
+                if (!data || len < header_size) {
+                    ESP_LOGE(TAG, "Invalid v%d binary packet size: %u", version_, static_cast<unsigned>(len));
+                    return;
                 }
+                if (version_ == 2) {
+                    BinaryProtocol2 bp2;
+                    memcpy(&bp2, data, sizeof(BinaryProtocol2));
+                    if (ntohs(bp2.version) != 2) return;
+                    msg_type = ntohs(bp2.type);
+                    timestamp = ntohl(bp2.timestamp);
+                    payload_size = ntohl(bp2.payload_size);
+                } else {
+                    BinaryProtocol3 bp3;
+                    memcpy(&bp3, data, sizeof(BinaryProtocol3));
+                    msg_type = bp3.type;
+                    payload_size = ntohs(bp3.payload_size);
+                }
+                const size_t available = len - header_size;
+                if (msg_type != 0) {
+                    ESP_LOGE(TAG, "Unsupported v%d binary message type: %u", version_, static_cast<unsigned>(msg_type));
+                    return;
+                }
+                if (payload_size == 0 || payload_size != available) {
+                    ESP_LOGE(TAG, "Invalid v%d binary payload size: %u (available: %u)",
+                             version_, static_cast<unsigned>(payload_size), static_cast<unsigned>(available));
+                    return;
+                }
+                payload = reinterpret_cast<const uint8_t*>(data) + header_size;
+            } else {
+                payload = reinterpret_cast<const uint8_t*>(data);
+                payload_size = len;
+            }
+            if (on_incoming_audio_ != nullptr) {
+                on_incoming_audio_(std::make_unique<AudioStreamPacket>(AudioStreamPacket{
+                    .sample_rate = server_sample_rate_,
+                    .frame_duration = server_frame_duration_,
+                    .timestamp = timestamp,
+                    .payload = std::vector<uint8_t>(payload, payload + payload_size),
+                }));
             }
         } else {
             // Parse JSON data
             auto root = cJSON_ParseWithLength(data, len);
             auto type = cJSON_GetObjectItem(root, "type");
-            if (cJSON_IsString(type)) {
+            if (cJSON_IsString(type) && type->valuestring) {
                 if (strcmp(type->valuestring, "hello") == 0) {
-                    ParseServerHello(root);
+                    const bool accepted = attempt->awaiting_hello && ParseServerHello(root);
+                    if (attempt->awaiting_hello) {
+                        attempt->hello_rejected = !accepted;
+                        attempt->awaiting_hello = false;
+                        xEventGroupSetBits(event_group_handle_, WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT);
+                    }
+                    cJSON_Delete(root);
+                    if (!accepted) {
+                        return;
+                    }
                 } else {
                     if (on_incoming_json_ != nullptr) {
                         on_incoming_json_(root);
                     }
+                    cJSON_Delete(root);
                 }
             } else {
                 ESP_LOGE(TAG, "Missing message type");
+                cJSON_Delete(root);
+                return;
             }
-            cJSON_Delete(root);
         }
         last_incoming_time_ = std::chrono::steady_clock::now();
     });
@@ -226,17 +253,24 @@ bool WebsocketProtocol::OpenAudioChannel() {
 
     // Wait for server hello
     EventBits_t bits = xEventGroupWaitBits(event_group_handle_, WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT, pdTRUE, pdFALSE, pdMS_TO_TICKS(10000));
+    bool hello_rejected = false;
     {
         std::lock_guard<std::recursive_mutex> lock(attempt->mutex);
-        if ((bits & WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT) && attempt->active && websocket_->IsConnected()) {
+        hello_rejected = attempt->hello_rejected;
+        if ((bits & WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT) && attempt->active &&
+            !attempt->awaiting_hello && !attempt->hello_rejected && websocket_->IsConnected()) {
             attempt->opened = true;
             if (on_audio_channel_opened_) on_audio_channel_opened_();
             return true;
         }
     }
     ResetSocket();
-    ESP_LOGE(TAG, "Failed to receive server hello");
-    SetError(bits ? Lang::Strings::SERVER_NOT_CONNECTED : Lang::Strings::SERVER_TIMEOUT);
+    if (hello_rejected) {
+        ESP_LOGE(TAG, "Invalid audio channel parameters in server hello");
+    } else {
+        ESP_LOGE(TAG, "Failed to receive server hello");
+    }
+    SetError((bits || hello_rejected) ? Lang::Strings::SERVER_NOT_CONNECTED : Lang::Strings::SERVER_TIMEOUT);
     return false;
 }
 
@@ -265,30 +299,63 @@ std::string WebsocketProtocol::GetHelloMessage() {
     return message;
 }
 
-void WebsocketProtocol::ParseServerHello(const cJSON* root) {
-    auto transport = cJSON_GetObjectItem(root, "transport");
-    if (!cJSON_IsString(transport) || strcmp(transport->valuestring, "websocket") != 0) {
-        ESP_LOGE(TAG, "Unsupported transport");
-        return;
+bool WebsocketProtocol::ParseServerHello(const cJSON* root) {
+    // Publish session state only after the complete reply matches our mono Opus path.
+    auto present = [](const cJSON* v) { return v && !cJSON_IsNull(v); };
+    auto integer = [](const cJSON* v) {
+        return cJSON_IsNumber(v) && v->valuedouble == static_cast<double>(v->valueint);
+    };
+    auto text = [](const cJSON* v) { return cJSON_IsString(v) && v->valuestring; };
+    if (!cJSON_IsObject(root)) {
+        return false;
     }
 
-    auto session_id = cJSON_GetObjectItem(root, "session_id");
-    if (cJSON_IsString(session_id)) {
-        session_id_ = session_id->valuestring;
-        ESP_LOGI(TAG, "Session ID: %s", session_id_.c_str());
+    auto transport = cJSON_GetObjectItem(root, "transport");
+    auto session = cJSON_GetObjectItem(root, "session_id");
+    if (!text(transport) || strcmp(transport->valuestring, "websocket") != 0 ||
+        (present(session) && !text(session))) {
+        ESP_LOGE(TAG, "Unsupported transport or invalid session_id");
+        return false;
     }
 
     auto audio_params = cJSON_GetObjectItem(root, "audio_params");
-    if (cJSON_IsObject(audio_params)) {
-        auto sample_rate = cJSON_GetObjectItem(audio_params, "sample_rate");
-        if (cJSON_IsNumber(sample_rate)) {
-            server_sample_rate_ = sample_rate->valueint;
-        }
-        auto frame_duration = cJSON_GetObjectItem(audio_params, "frame_duration");
-        if (cJSON_IsNumber(frame_duration)) {
-            server_frame_duration_ = frame_duration->valueint;
-        }
+    if (present(audio_params) && !cJSON_IsObject(audio_params)) {
+        ESP_LOGE(TAG, "Invalid audio_params");
+        return false;
+    }
+    auto format = cJSON_GetObjectItem(audio_params, "format");
+    auto channels = cJSON_GetObjectItem(audio_params, "channels");
+    auto rate = cJSON_GetObjectItem(audio_params, "sample_rate");
+    auto duration = cJSON_GetObjectItem(audio_params, "frame_duration");
+    if ((present(format) && (!text(format) || strcmp(format->valuestring, "opus") != 0)) ||
+        (present(channels) && (!integer(channels) || channels->valueint != 1)) ||
+        (present(rate) && !integer(rate)) ||
+        (present(duration) && !integer(duration))) {
+        ESP_LOGE(TAG, "Unsupported audio_params");
+        return false;
     }
 
-    xEventGroupSetBits(event_group_handle_, WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT);
+    const int sample_rate = present(rate) ? rate->valueint : 24000;
+    const int frame_ms = present(duration) ? duration->valueint : 60;
+    switch (sample_rate) {
+        case 8000: case 12000: case 16000: case 24000: case 48000: break;
+        default:
+            ESP_LOGE(TAG, "Unsupported sample_rate: %d", sample_rate);
+            return false;
+    }
+    // Integer durations mapped by AS_OPUS_GET_FRAME_DRU_ENUM in audio_service.h.
+    switch (frame_ms) {
+        case 5: case 10: case 20: case 40: case 60: case 80: case 100: case 120: break;
+        default:
+            ESP_LOGE(TAG, "Unsupported frame_duration: %d", frame_ms);
+            return false;
+    }
+
+    session_id_ = present(session) ? session->valuestring : "";
+    if (!session_id_.empty()) {
+        ESP_LOGI(TAG, "Session ID: %s", session_id_.c_str());
+    }
+    server_sample_rate_ = sample_rate;
+    server_frame_duration_ = frame_ms;
+    return true;
 }

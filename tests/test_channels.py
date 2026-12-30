@@ -25,6 +25,7 @@ def fixture():
                            mqtt.index('std::string MqttProtocol::DecodeHexString')]
     source = r'''
 #include <atomic>
+#include <bit>
 #include <cassert>
 #include <cctype>
 #include <climits>
@@ -77,9 +78,12 @@ namespace Lang::Strings {
 constexpr auto SERVER_NOT_FOUND="missing", SERVER_TIMEOUT="timeout", SERVER_NOT_CONNECTED="failed", SERVER_ERROR="send";
 }
 struct Settings {
+    static inline int ws_version=1;
     Settings(const char*, bool) {}
     std::string GetString(const char* key) { return key; }
-    int GetInt(const char*, int fallback=1) { return fallback; }
+    int GetInt(const char* key, int fallback=1) {
+        return std::strcmp(key, "version")==0 ? ws_version : fallback;
+    }
 };
 namespace SystemInfo { std::string GetMacAddress(){ return ""; } }
 struct Udp {
@@ -114,6 +118,10 @@ struct Callbacks {
     std::function<void(const char*,size_t,bool)> data;
     std::function<void()> disconnect;
     void hello(const char* id) { data(id,1,false); }
+    void text(const std::string& msg) { data(msg.data(), msg.size(), false); }
+    void binary(const std::vector<uint8_t>& frame) {
+        data(frame.empty() ? nullptr : reinterpret_cast<const char*>(frame.data()), frame.size(), true);
+    }
 } current;
 struct WebSocket {
     static inline bool connect_ok=true, send_ok=true;
@@ -136,7 +144,35 @@ struct Board {
     auto CreateUdp(int) { return no_udp ? nullptr : std::make_unique<Udp>(); }
     auto CreateWebSocket(int) { return std::make_unique<WebSocket>(); }
 };
-struct AudioStreamPacket {};
+struct AudioStreamPacket {
+    int sample_rate=0;
+    int frame_duration=0;
+    uint32_t timestamp=0;
+    std::vector<uint8_t> payload;
+    uint32_t spectrum_epoch=0;
+};
+#pragma pack(push, 1)
+struct BinaryProtocol2 {
+    uint16_t version;
+    uint16_t type;
+    uint32_t reserved;
+    uint32_t timestamp;
+    uint32_t payload_size;
+};
+struct BinaryProtocol3 {
+    uint8_t type;
+    uint8_t reserved;
+    uint16_t payload_size;
+};
+#pragma pack(pop)
+inline uint16_t ws_bswap16(uint16_t v) { return static_cast<uint16_t>((v >> 8) | (v << 8)); }
+inline uint32_t ws_bswap32(uint32_t v) {
+    return ((v & 0xFFu) << 24) | ((v & 0xFF00u) << 8) | ((v & 0xFF0000u) >> 8) | ((v >> 24) & 0xFFu);
+}
+inline uint16_t htons(uint16_t v) { return std::endian::native == std::endian::little ? ws_bswap16(v) : v; }
+inline uint16_t ntohs(uint16_t v) { return htons(v); }
+inline uint32_t htonl(uint32_t v) { return std::endian::native == std::endian::little ? ws_bswap32(v) : v; }
+inline uint32_t ntohl(uint32_t v) { return htonl(v); }
 struct mbedtls_aes_context { unsigned char key[16]{}; bool initialized=false; };
 void mbedtls_aes_init(mbedtls_aes_context* ctx) { ctx->initialized=true; }
 int mbedtls_aes_setkey_enc(mbedtls_aes_context* ctx, const unsigned char* key, unsigned int keybits) {
@@ -313,6 +349,7 @@ struct Protocol {
     int server_sample_rate_=24000,server_frame_duration_=60;
     std::chrono::steady_clock::time_point last_incoming_time_;
     std::function<void()> on_audio_channel_opened_,on_audio_channel_closed_;
+    std::function<void(std::unique_ptr<AudioStreamPacket>)> on_incoming_audio_;
     std::function<void(const cJSON*)> on_incoming_json_;
     std::function<void()> on_connected_, on_disconnected_;
     bool IsTimeout() const ''' + block(protocol, 'bool Protocol::IsTimeout') + r'''
@@ -362,7 +399,6 @@ std::string WebsocketProtocol::GetHelloMessage() { return "hello"; }
         marker = 'WebsocketProtocol::' + signature
         start = ws.rfind('\n', 0, ws.index(marker)) + 1
         source += ws[start:ws.index('{', start)] + block(ws, marker) + '\n'
-    source = source.replace(block(source, 'if (binary)'), '{}')
     return source + r'''
 int main() {
     MqttProtocol mqtt;
@@ -585,6 +621,146 @@ int main() {
     }
     old.hello("late"); old.disconnect();
     assert(!WebSocket::live);
+
+    // WebSocket hello parameter validation, atomic failure, and clean retry.
+    {
+        WebsocketProtocol ws;
+        int ready=0;
+        ws.on_audio_channel_opened_=[&] { ++ready; };
+        const char* bad_ws_hellos[] = {
+            "{bad",
+            "[]",
+            R"({"type":"hello"})",
+            R"({"type":"hello","transport":123})",
+            R"({"type":"hello","transport":"udp"})",
+            R"({"type":"hello","transport":"websocket","session_id":123})",
+            R"({"type":"hello","transport":"websocket","audio_params":[]})",
+            R"({"type":"hello","transport":"websocket","audio_params":{"format":"pcm"}})",
+            R"({"type":"hello","transport":"websocket","audio_params":{"channels":2}})",
+            R"({"type":"hello","transport":"websocket","audio_params":{"channels":0}})",
+            R"({"type":"hello","transport":"websocket","audio_params":{"channels":1.5}})",
+            R"({"type":"hello","transport":"websocket","audio_params":{"sample_rate":0}})",
+            R"({"type":"hello","transport":"websocket","audio_params":{"sample_rate":44100}})",
+            R"({"type":"hello","transport":"websocket","audio_params":{"sample_rate":16000.5}})",
+            R"({"type":"hello","transport":"websocket","audio_params":{"frame_duration":30}})",
+            R"({"type":"hello","transport":"websocket","audio_params":{"frame_duration":"60"}})",
+            R"({"type":"hello","transport":"websocket","session_id":"polluted","audio_params":{"sample_rate":44100,"frame_duration":20}})"
+        };
+        for (const char* payload : bad_ws_hellos) {
+            Settings::ws_version=1;
+            const auto prev_incoming=ws.last_incoming_time_;
+            during_wait=[&] { current.text(payload); };
+            assert(!ws.OpenAudioChannel());
+            assert(!WebSocket::live && !ws.IsAudioChannelOpened());
+            assert(ws.error_occurred_ && ws.session_id_.empty());
+            assert(ws.error == (std::strstr(payload, "\"hello\"") ? "failed" : "timeout"));
+            assert(ws.server_sample_rate_==24000 && ws.server_frame_duration_==60);
+            assert(ws.last_incoming_time_==prev_incoming);
+
+            // Next valid handshake must recover cleanly.
+            during_wait=[&] {
+                current.text(R"({"type":"hello","transport":"websocket","session_id":"ok","audio_params":{"format":"opus","channels":1,"sample_rate":16000,"frame_duration":20}})");
+            };
+            assert(ws.OpenAudioChannel());
+            assert(ws.IsAudioChannelOpened() && ws.session_id_=="ok");
+            assert(ws.server_sample_rate_==16000 && ws.server_frame_duration_==20);
+            // Duplicate hello after open must not mutate negotiated parameters.
+            current.text(R"({"type":"hello","transport":"websocket","session_id":"hijack","audio_params":{"sample_rate":48000,"frame_duration":40}})");
+            assert(ws.session_id_=="ok" && ws.server_sample_rate_==16000 && ws.server_frame_duration_==20);
+            ws.CloseAudioChannel();
+            assert(!WebSocket::live);
+        }
+
+        // Null/omitted optional fields keep default 24000 Hz / 60 ms.
+        during_wait=[&] {
+            current.text(R"({"type":"hello","transport":"websocket","session_id":null,"audio_params":null})");
+        };
+        assert(ws.OpenAudioChannel());
+        assert(ws.session_id_.empty() && ws.server_sample_rate_==24000 && ws.server_frame_duration_==60);
+        ws.CloseAudioChannel();
+
+        // Audio frame boundary verification for v1 (preserved), v2, and v3.
+        std::vector<std::unique_ptr<AudioStreamPacket>> received;
+        ws.on_incoming_audio_=[&](std::unique_ptr<AudioStreamPacket> p) {
+            received.push_back(std::move(p));
+        };
+
+        // v1: raw Opus payload passes through untouched.
+        Settings::ws_version=1;
+        during_wait=[&] {
+            current.text(R"({"type":"hello","transport":"websocket","audio_params":{"format":"opus","channels":1,"sample_rate":16000,"frame_duration":20}})");
+        };
+        assert(ws.OpenAudioChannel());
+        current.binary({0xAA, 0xBB, 0xCC});
+        assert(received.size()==1);
+        assert(received[0]->sample_rate==16000 && received[0]->frame_duration==20 && received[0]->timestamp==0);
+        assert((received[0]->payload == std::vector<uint8_t>{0xAA, 0xBB, 0xCC}));
+        received.clear();
+        ws.CloseAudioChannel();
+
+        // v2: header completeness, message type, and exact payload range checks.
+        auto make_v2=[&](uint16_t type, uint32_t ts, uint32_t declared_len, const std::vector<uint8_t>& body) {
+            std::vector<uint8_t> out(sizeof(BinaryProtocol2) + body.size());
+            BinaryProtocol2 hdr{htons(2), htons(type), 0, htonl(ts), htonl(declared_len)};
+            std::memcpy(out.data(), &hdr, sizeof(hdr));
+            if (!body.empty()) std::memcpy(out.data() + sizeof(hdr), body.data(), body.size());
+            return out;
+        };
+        Settings::ws_version=2;
+        during_wait=[&] {
+            current.text(R"({"type":"hello","transport":"websocket","audio_params":{"format":"opus","channels":1,"sample_rate":24000,"frame_duration":60}})");
+        };
+        assert(ws.OpenAudioChannel());
+        const auto v2_open_time=ws.last_incoming_time_;
+        // Malformed/inconsistent v2 frames must be dropped without refreshing timestamp.
+        current.data(nullptr, 4, true);
+        current.binary({});
+        current.binary(std::vector<uint8_t>(sizeof(BinaryProtocol2) - 1, 0));
+        current.binary(make_v2(0, 100, 0, {}));                    // empty payload
+        current.binary(make_v2(1, 100, 3, {1, 2, 3}));             // non-OPUS type (JSON)
+        current.binary(make_v2(0, 100, 4, {1, 2, 3}));             // truncated payload
+        current.binary(make_v2(0, 100, 0xFFFFFFFFu, {1, 2, 3}));   // overflow-sized payload
+        current.binary(make_v2(0, 100, 2, {1, 2, 3}));             // trailing extra bytes
+        assert(received.empty() && ws.last_incoming_time_==v2_open_time);
+        // Valid v2 frame is delivered intact.
+        current.binary(make_v2(0, 987654, 3, {0x11, 0x22, 0x33}));
+        assert(received.size()==1);
+        assert(received[0]->sample_rate==24000 && received[0]->frame_duration==60 && received[0]->timestamp==987654);
+        assert((received[0]->payload == std::vector<uint8_t>{0x11, 0x22, 0x33}));
+        received.clear();
+        ws.CloseAudioChannel();
+
+        // v3: header completeness, message type, and exact payload range checks.
+        auto make_v3=[&](uint8_t type, uint16_t declared_len, const std::vector<uint8_t>& body) {
+            std::vector<uint8_t> out(sizeof(BinaryProtocol3) + body.size());
+            BinaryProtocol3 hdr{type, 0, htons(declared_len)};
+            std::memcpy(out.data(), &hdr, sizeof(hdr));
+            if (!body.empty()) std::memcpy(out.data() + sizeof(hdr), body.data(), body.size());
+            return out;
+        };
+        Settings::ws_version=3;
+        during_wait=[&] {
+            current.text(R"({"type":"hello","transport":"websocket","audio_params":{"format":"opus","channels":1,"sample_rate":48000,"frame_duration":10}})");
+        };
+        assert(ws.OpenAudioChannel());
+        const auto v3_open_time=ws.last_incoming_time_;
+        current.data(nullptr, 4, true);
+        current.binary({});
+        current.binary(std::vector<uint8_t>(sizeof(BinaryProtocol3) - 1, 0));
+        current.binary(make_v3(0, 0, {}));                         // empty payload
+        current.binary(make_v3(1, 3, {1, 2, 3}));                  // non-OPUS type
+        current.binary(make_v3(0, 5, {1, 2, 3}));                  // truncated payload
+        current.binary(make_v3(0, 2, {1, 2, 3}));                  // trailing extra bytes
+        assert(received.empty() && ws.last_incoming_time_==v3_open_time);
+        current.binary(make_v3(0, 4, {0x44, 0x55, 0x66, 0x77}));
+        assert(received.size()==1);
+        assert(received[0]->sample_rate==48000 && received[0]->frame_duration==10 && received[0]->timestamp==0);
+        assert((received[0]->payload == std::vector<uint8_t>{0x44, 0x55, 0x66, 0x77}));
+        received.clear();
+        ws.CloseAudioChannel();
+        Settings::ws_version=1;
+        during_wait={};
+    }
 }
 '''
 
@@ -603,4 +779,4 @@ if __name__ == '__main__':
             flags = ['-std=c++20', '-pthread', str(src), '-o', str(exe)]
         subprocess.run([compiler, *flags], check=True, cwd=root)
         subprocess.run([exe], check=True, cwd=root, timeout=15)
-        print('PASS: UDP readiness, MQTT hello validation and atomic retries, MQTT disconnects, expiry and retries, deferred closes, TTS session filtering, independent MCP, WebSocket callback lifetime')
+        print('PASS: UDP readiness, MQTT hello validation and atomic retries, MQTT disconnects, expiry and retries, deferred closes, TTS session filtering, independent MCP, WebSocket callback lifetime, WebSocket hello validation and v2/v3 audio framing')
