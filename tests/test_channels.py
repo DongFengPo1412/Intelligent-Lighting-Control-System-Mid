@@ -131,7 +131,10 @@ struct WebSocket {
     bool IsConnected() { return connect_ok; }
     bool Connect(const char*) { return connect_ok; }
     bool Send(const std::string&) { return send_ok; }
-    void SetHeader(const char*,const char*) {}
+    static inline std::string announced;
+    void SetHeader(const char* key,const char* value) {
+        if (std::strcmp(key, "Protocol-Version")==0) announced=value;
+    }
     void OnData(decltype(current.data) f) { current.data=f; }
     void OnDisconnected(decltype(current.disconnect) f) { current.disconnect=f; }
 };
@@ -758,6 +761,22 @@ int main() {
         assert((received[0]->payload == std::vector<uint8_t>{0x44, 0x55, 0x66, 0x77}));
         received.clear();
         ws.CloseAudioChannel();
+        // No stale framing on reconnect. Unsupported versions never reach the peer.
+        for (int version : {2, 0, 3, 0, 4, -1, 1}) {
+            Settings::ws_version=version;
+            WebSocket::announced.clear();
+            if (version < 0 || version > 3) {
+                assert(!ws.OpenAudioChannel() && !WebSocket::live);
+                assert(WebSocket::announced.empty() && !ws.IsAudioChannelOpened());
+                continue;
+            }
+            assert(ws.OpenAudioChannel());
+            assert(WebSocket::announced==std::to_string(version ? version : 1));
+            current.binary({0x11,0x22,0x33});
+            assert(received.size()==(version<=1 ? 1u : 0u));
+            received.clear();
+            ws.CloseAudioChannel();
+        }
         Settings::ws_version=1;
         during_wait={};
     }

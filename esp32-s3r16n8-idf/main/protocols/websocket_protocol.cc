@@ -109,9 +109,12 @@ bool WebsocketProtocol::OpenAudioChannel() {
     Settings settings("websocket", false);
     std::string url = settings.GetString("url");
     std::string token = settings.GetString("token");
-    int version = settings.GetInt("version");
-    if (version != 0) {
-        version_ = version;
+    // Resolve every connection independently, even after a v2/v3 session.
+    const int version = settings.GetInt("version");
+    version_ = version == 0 ? 1 : version;
+    if (version_ < 1 || version_ > 3) {
+        ESP_LOGE(TAG, "Unsupported WebSocket protocol version: %d", version_);
+        return false;
     }
 
     error_occurred_ = false;
